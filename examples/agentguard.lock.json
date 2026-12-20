@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "servers": {
+    "ops": {
+      "create_ticket": "ae1e9f31f0daaba5c669ce02f00ced78c083cdd2298c47a758b364ee5c144662",
+      "fetch_webpage": "d2c8928fd9537765f34c54fdf293bb1fc898a0b2200c433293768725f93e334f",
+      "query_complaints": "9f6ac49aa7b93a422a8bc9d6d7d1dc988343541b71e8f93a77a85534f84f1047",
+      "read_payroll": "187b8773ffa060ba92916e8783b60712e293eeb38050b4ace979b1decdb0b509",
+      "restart_server": "34b6a594a38496218a1c5cb81140f794c9843db86cb34573bffaee452c1ce13f",
+      "transfer_funds": "b1a4f4f6085156ebfc824dfd08f308580ae4f7fbbb6a672f8bb1bac4b0d739ba"
+    }
+  }
+}

@@ -1,0 +1,33 @@
+[project]
+name = "agentguard"
+version = "0.1.0"
+description = "Portable, deterministic guardrail framework for agentic AI: control plane, Tool/MCP gateway, human-in-the-loop approvals and a tamper-evident audit ledger."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "cedarpy>=4.1",
+  "mcp>=2.0",
+  "pydantic>=2.6",
+  "pyyaml>=6.0",
+  "jsonschema>=4.21",
+  "anyio>=4.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+agentguard = "agentguard.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentguard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_default_fixture_loop_scope = "function"

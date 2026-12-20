@@ -1,0 +1,195 @@
+# agentguard
+
+Portable, deterministic guardrails for agentic AI.
+
+> **The LLM proposes. The control plane decides.**
+
+Agents can be manipulated: by users, by poisoned documents, by tool outputs and by other agents. agentguard keeps the critical controls out of reach of the model:
+
+- authorization
+- tool permissions
+- transaction limits
+- execution budgets
+- access policies
+- human approval
+
+These controls are plain code and Cedar policies, enforced at a gateway that every tool call must pass. Model-based checks (injection classifiers, content safety) can only *tighten* a decision, never loosen it.
+
+It runs on any cloud or on-premises: the core has no cloud dependency, and provider services plug in behind fixed interfaces.
+
+See `docs/architecture.html` for the architecture and flow diagrams.
+
+## Status
+
+**Milestone 1: control plane and Tool/MCP gateway (PEP4).** Working and tested.
+**Milestone 2: approval channel with verified identity.** Working and tested (97 tests).
+
+| Component | Module | Decides with |
+|---|---|---|
+| Policy decision point | `control_plane/pdp.py` | fixed check order, fail-closed |
+| Authorization | `control_plane/authorization.py` | Cedar policies (evaluation errors = deny) |
+| Tool registry & permissions | `control_plane/tool_registry.py` | config allowlist, JSON Schema, pinned fingerprints |
+| Transaction limits | `control_plane/transaction_limits.py` | per-call, rolling 24h amount, hourly/daily rate; atomic reserve/commit |
+| Execution budgets | `control_plane/budgets.py` | tool calls, wall-clock, cost, tokens, loop detection |
+| Access policy | `control_plane/access_policy.py` | clearance vs data classification, tenant isolation |
+| Approval service (HITL) | `control_plane/approvals.py` | plan-hash bound, single-use, expiring, four-eyes for tier 3, verified approvers only |
+| Approver identity | `identity/oidc.py`, `identity/slack.py` | OIDC tokens from any IdP (signature, issuer, audience, age, group, MFA); signed Slack requests |
+| Approval server | `approval_server.py` | OIDC-protected REST API + Slack interactive buttons |
+| Credential broker | `control_plane/credentials.py` | single-use HMAC tokens bound to the exact call |
+| Kill switch, circuit breaker | `control_plane/killswitch.py` | operator stop (global / principal / tool), auto-open on failures |
+| Tool/MCP gateway (PEP4) | `gateway/tool_gateway.py`, `gateway/mcp_proxy.py` | the enforcement pipeline + MCP proxy |
+| Result guard | `gateway/result_guard.py` | indirect-injection patterns, hidden Unicode, PII/secret masking |
+| Audit ledger | `audit/ledger.py` | hash-chained JSONL, secret redaction, tamper detection |
+
+## How a tool call is enforced
+
+```
+agent ──MCP──► agentguard gateway ──► downstream MCP servers / APIs
+                 1 kill switch
+                 2 tool registered, pinned, unchanged
+                 3 arguments match schema + constraints, size cap
+                 4 risk tier = base tier, raised by escalation rules
+                 5 access policy: clearance, tenant
+                 6 Cedar authorization
+                 7 circuit breaker
+                 8 execution budget (calls, time, cost, tokens, loops)
+                 9 transaction limits
+                10 tier needs approval? → open request, return "pending", nothing runs
+                11 reserve transaction (atomic re-check)
+                12 mint single-use credential for this exact call
+                13 execute with timeout
+                14 result guard: injection scan, PII mask, tagged UNTRUSTED
+                15 every step written to the hash-chained audit ledger
+```
+
+Denials and pending approvals go back to the agent as structured data. The agent can re-plan, but nothing it says can turn a deny into an allow.
+
+## Quick start
+
+```bash
+uv venv && uv pip install -e ".[dev]"
+pytest                          # 97 tests
+python examples/demo.py         # end-to-end walkthrough, in-process
+```
+
+Run the gateway for a real agent (stdio MCP). Point your agent's MCP client at this command instead of at the tool servers:
+
+```bash
+cd examples
+export AGENTGUARD_CREDENTIAL_SECRET=$(openssl rand -hex 32)
+agentguard check -c guardrails.yaml
+agentguard pin   -c guardrails.yaml          # review fingerprints
+agentguard pin   -c guardrails.yaml --yes    # write agentguard.lock.json
+agentguard serve -c guardrails.yaml --principal it-ops-agent
+```
+
+Operate it from another terminal:
+
+```bash
+agentguard approvals -c guardrails.yaml list
+agentguard approvals -c guardrails.yaml approve <id> --token-file ~/.agentguard/id_token
+agentguard approvals -c guardrails.yaml reject  <id> --token "$ID_TOKEN" --note "outside change window"
+agentguard approval-server -c guardrails.yaml --port 8787   # REST API + Slack buttons (put TLS in front)
+agentguard kill      -c guardrails.yaml engage --scope principal --target finance-agent --reason "incident 42"
+agentguard kill      -c guardrails.yaml release --scope principal --target finance-agent
+agentguard audit     -c guardrails.yaml verify
+```
+
+## Configuration
+
+One YAML file (`examples/guardrails.yaml`) plus Cedar policies (`examples/policies/main.cedar`). Unknown keys are rejected, so a typo cannot silently disable a control.
+
+The defaults are the safe choice:
+- an unclassified tool is tier 3
+- pins are required
+- tier 3 needs two approvers
+- agents cannot be approvers
+- with no approvers configured, approvals are impossible rather than automatic
+
+Risk tiers:
+
+| Tier | Meaning | Default handling |
+|---|---|---|
+| 0 | read / report | automatic |
+| 1 | low-risk change | automatic, inside limits |
+| 2 | security-relevant | one named approver |
+| 3 | destructive / production | two distinct approvers (four-eyes) |
+
+Escalation rules raise a tier from the call's arguments (for example `environment: prod` → tier 3, `amount > 5000` → tier 3). They can never lower it.
+
+## Human approval with verified identity
+
+Approvals are only accepted from an approver whose identity was verified:
+
+| Channel | How identity is proven | MFA signal |
+|---|---|---|
+| REST API / CLI | OIDC bearer token from your IdP (Entra ID, Okta, Google, Cognito, Keycloak…), checked against the IdP's published keys | `amr` (RFC 8176) or `acr` claim |
+| Slack buttons | Slack request signature (HMAC, 5-minute replay window) + Slack user id mapped to an approver | only if `slack.assume_mfa` (workspace enforces SSO + MFA) |
+
+How tokens are checked:
+- **Signatures:** asymmetric algorithms only. `none` and HS* are refused, which blocks algorithm-confusion attacks.
+- **Claims:** issuer, audience, expiry and token age must all be valid.
+- **Group:** when `required_group` is set, the token must carry it.
+- **Mapping:** the token must match exactly one configured approver, by subject or by verified email.
+- **Key rotation:** handled by refetching the JWKS when a token's key id is unknown, rate-limited.
+
+How approvers are governed:
+- each approver has a `max_tier`
+- tiers listed in `mfa_required_tiers` (tier 3 by default) need an MFA-verified sign-in
+- tier 3 needs two different approvers
+- every attempt, accepted or refused, is written to the audit ledger with the approver's identity, method, subject and MFA status
+
+`--as NAME` on the CLI works only when you set `approvals.allow_unverified_cli: true`. That is for local development only: `agentguard check` warns about it, and such approvals are recorded as `unverified-cli`.
+
+The gateway, the approval server and the CLI can share one audit file. Each append takes a file lock and continues the hash chain from the last line on disk.
+
+## Design rules
+
+1. **Code decides.** No model participates in authorization, limits, permissions, budgets or access.
+2. **Models only tighten.** Classifier verdicts can flag or block; a failing classifier flags.
+3. **Fail closed.** Any guard error, Cedar evaluation error, or missing approver means deny.
+4. **No standing credentials.** Each call gets a token bound to principal, tool, run and argument hash, valid for seconds, usable once.
+5. **Outputs are data.** Tool results are tagged untrusted and scanned before the agent sees them.
+6. **Identity is fixed outside the prompt.** The gateway's principal is set at launch by the orchestrator.
+7. **Everything is explainable.** Each decision records the reasons, the matched Cedar policy ids and the policy version.
+
+## Standards alignment
+
+agentguard provides technical controls that *support* these frameworks. On its own it does not make a system compliant.
+
+| Framework | Relevant controls |
+|---|---|
+| OWASP Top 10 for LLM Apps (2025) | LLM01 prompt injection → result guard, untrusted tagging; LLM02 sensitive info → PII masking, clearance, tenancy; LLM03 supply chain → pinned tool fingerprints; LLM06 excessive agency → allowlist, tiers, approvals, limits; LLM10 unbounded consumption → budgets, circuit breaker |
+| NIST AI RMF | Govern (versioned policy-as-code), Manage (kill switch, approvals), Measure (audit ledger, decision records) |
+| EU AI Act | human oversight (approval service, kill switch), record-keeping (tamper-evident logs) |
+| ISO/IEC 42001 | operational controls and evidence for an AI management system |
+
+## Portability
+
+The core (control plane, gateway, ledger) is cloud-neutral Python. Provider services attach through adapters:
+
+| Interface | AWS | Azure | GCP | Self-hosted |
+|---|---|---|---|---|
+| state store | DynamoDB | Cosmos DB | Firestore | SQLite / Postgres |
+| credential exchange | STS | Managed Identity | Workload Identity | Vault |
+| content-safety classifier | Bedrock Guardrails | AI Content Safety | Model Armor | local model |
+| approval channel | Step Functions / Slack | Logic Apps / Teams | Workflows | CLI / web |
+| audit sink | S3 Object Lock / CloudWatch | immutable Blob / Monitor | Cloud Logging | JSONL + hash chain |
+
+## Known limits of milestone 1
+
+- **Microsoft Teams approvals are not built yet.** Use the REST API (OIDC) or Slack.
+- **The approval server serves plain HTTP.** Put it behind TLS (a reverse proxy, API Management or API Gateway).
+- **Run budgets are held in memory, per gateway process.** Transaction limits, approvals, nonces and the kill switch are durable.
+- **The result guard's injection patterns are a baseline.** For stronger detection, add a model classifier through `ResultGuard(classifiers=[...])`.
+- **SQLite state suits a single host.** Use a networked store for multi-instance gateways.
+
+## Roadmap
+
+1. **Ingress and egress gateways (PEP1, PEP6).** Input injection screening, PII, size limits; grounding and output checks.
+2. **Message bus for agent-to-agent traffic (PEP3).** Signed messages, schema checks, delegation authorization, circular-delegation detection.
+3. **Data gateway (PEP5).** Row/field filtering, memory and RAG write protection.
+4. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
+5. **More approval channels.** Teams, plus a web approval page with sign-in.
+6. **Observability.** OpenTelemetry export, anomaly alerts.
+7. **Evaluation pipeline.** Red-team and regression suites as a release gate.

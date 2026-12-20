@@ -1,0 +1,92 @@
+"""Wires every guardrail component from one configuration."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from .audit.ledger import AuditLedger
+from .config import GuardrailConfig
+from .control_plane.access_policy import AccessPolicyService
+from .control_plane.approvals import ApprovalChannel, ApprovalService
+from .control_plane.authorization import CedarAuthorizer
+from .control_plane.budgets import ExecutionBudgetService
+from .control_plane.credentials import CredentialBroker
+from .control_plane.killswitch import CircuitBreaker, KillSwitch
+from .control_plane.pdp import PolicyDecisionPoint
+from .control_plane.tool_registry import ToolRegistry, load_pins
+from .control_plane.transaction_limits import TransactionLimitService
+from .gateway.result_guard import Classifier, ResultGuard, mask_pii
+from .gateway.tool_gateway import ToolGateway
+from .state import StateStore
+
+
+@dataclass
+class Guardrails:
+    config: GuardrailConfig
+    store: StateStore
+    ledger: AuditLedger
+    registry: ToolRegistry
+    authorizer: CedarAuthorizer
+    access: AccessPolicyService
+    limits: TransactionLimitService
+    budgets: ExecutionBudgetService
+    approvals: ApprovalService
+    broker: CredentialBroker
+    killswitch: KillSwitch
+    breaker: CircuitBreaker
+    guard: ResultGuard
+    pdp: PolicyDecisionPoint
+    gateway: ToolGateway
+
+    @classmethod
+    def from_config(
+        cls,
+        config: GuardrailConfig | str | Path,
+        *,
+        credential_secret: bytes | None = None,
+        approval_channels: list[ApprovalChannel] | None = None,
+        classifiers: list[Classifier] | None = None,
+    ) -> Guardrails:
+        cfg = config if isinstance(config, GuardrailConfig) else GuardrailConfig.load(config)
+        store = StateStore(cfg.state_location())
+        mask = (lambda s: mask_pii(s)[0]) if cfg.mask_pii_in_audit else None
+        ledger = AuditLedger(cfg.resolve(cfg.audit_path), mask=mask)
+        registry = ToolRegistry(cfg.tools, load_pins(cfg.resolve(cfg.lock_path)), cfg.require_pins,
+                                cfg.budgets.max_argument_bytes)
+        authorizer = CedarAuthorizer(cfg.policy_text(), cfg.tools)
+        access = AccessPolicyService()
+        limits = TransactionLimitService(store)
+        budgets = ExecutionBudgetService(cfg.budgets)
+        approvals = ApprovalService(store, cfg.approvals, channels=list(approval_channels or []), ledger=ledger)
+        slack = cfg.approvals.slack
+        if approval_channels is None and slack is not None and slack.channel:
+            token = os.environ.get(slack.bot_token_env)
+            if token:
+                from .identity.slack import SlackApprovalChannel
+
+                approvals.add_channel(SlackApprovalChannel(slack, token))
+            else:
+                print(f"agentguard: {slack.bot_token_env} not set; approval requests will not be posted to Slack",
+                      file=sys.stderr)
+        if credential_secret is None:
+            env = os.environ.get(cfg.credential_secret_env)
+            if env:
+                credential_secret = env.encode("utf-8")
+            else:
+                credential_secret = secrets.token_bytes(32)
+                print(f"agentguard: {cfg.credential_secret_env} not set; using an ephemeral credential secret",
+                      file=sys.stderr)
+        broker = CredentialBroker(credential_secret, store, cfg.credential_ttl_seconds)
+        killswitch = KillSwitch(store)
+        breaker = CircuitBreaker(store, cfg.circuit_breaker.failure_threshold, cfg.circuit_breaker.cooldown_seconds)
+        guard = ResultGuard(cfg.result_guard, classifiers)
+        pdp = PolicyDecisionPoint(cfg, registry, authorizer, access, limits, budgets, killswitch, breaker, approvals)
+        gateway = ToolGateway(cfg, pdp, registry, authorizer, limits, budgets, approvals, broker, breaker, guard,
+                              ledger)
+        ledger.append("framework.started", policy_version=cfg.policy_version, tools=sorted(cfg.tools))
+        return cls(cfg, store, ledger, registry, authorizer, access, limits, budgets, approvals, broker, killswitch,
+                   breaker, guard, pdp, gateway)

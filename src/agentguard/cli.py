@@ -1,0 +1,280 @@
+"""agentguard command line.
+
+  agentguard check     --config guardrails.yaml
+  agentguard pin       --config guardrails.yaml            # fingerprint downstream tools into the lock file
+  agentguard serve     --config guardrails.yaml --principal it-ops-agent
+  agentguard approvals list|approve|reject ...             # human-in-the-loop (identity token required)
+  agentguard approval-server --config guardrails.yaml      # OIDC-authenticated API + Slack buttons
+  agentguard kill      engage|release|status ...           # corrective control
+  agentguard audit     verify --config guardrails.yaml
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import os
+import time
+from contextlib import AsyncExitStack
+from pathlib import Path
+from typing import Any
+
+import anyio
+
+from .audit.ledger import AuditLedger
+from .config import GuardrailConfig
+from .control_plane.approvals import ApprovalError, ApprovalService
+from .control_plane.authorization import CedarAuthorizer
+from .control_plane.killswitch import KillSwitch
+from .control_plane.tool_registry import load_pins, tool_fingerprint, write_pins
+from .identity.models import UNVERIFIED_CLI, IdentityError, VerifiedApprover
+from .identity.oidc import OIDCVerifier
+from .state import StateStore
+
+
+def _load(args: argparse.Namespace) -> GuardrailConfig:
+    return GuardrailConfig.load(args.config)
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    cfg = _load(args)
+    CedarAuthorizer(cfg.policy_text(), cfg.tools)
+    pins = load_pins(cfg.resolve(cfg.lock_path))
+    print(f"config ok: policy_version={cfg.policy_version}, {len(cfg.principals)} principals, "
+          f"{len(cfg.tools)} tools, {len(cfg.servers)} servers")
+    for name, tool in sorted(cfg.tools.items()):
+        pinned = "pinned" if tool.server and name in pins.get(tool.server, {}) else (
+            "local" if tool.server is None else "UNPINNED")
+        print(f"  {name:28} tier {tool.risk_tier}  server={tool.server or '-':10} {pinned}")
+    ap = cfg.approvals
+    channels = [n for n, on in (("oidc", ap.oidc), ("slack", ap.slack)) if on]
+    print(f"approvals: {len(ap.approvers)} approvers, channels: {', '.join(channels) or 'none'}, "
+          f"MFA required for tiers {ap.mfa_required_tiers}")
+    for name, a in sorted(ap.approvers.items()):
+        bound = len(a.emails) + len(a.oidc_subjects) + len(a.slack_user_ids)
+        print(f"  {name:28} max tier {a.max_tier}  {bound} identity binding(s)"
+              + ("" if bound or ap.allow_unverified_cli else "  WARNING: cannot be verified"))
+    if not ap.approvers:
+        print("warning: no approvers configured; every tier 2/3 call will wait forever", file=sys.stderr)
+    if ap.allow_unverified_cli:
+        print("WARNING: allow_unverified_cli is on: anyone with CLI access can approve as anyone (development only)",
+              file=sys.stderr)
+    if not channels and not ap.allow_unverified_cli and ap.approvers:
+        print("warning: no verified approval channel (oidc / slack): approvals are impossible", file=sys.stderr)
+    return 0
+
+
+async def _discover(cfg: GuardrailConfig) -> dict[str, dict[str, str]]:
+    from mcp import Client
+
+    from .gateway.mcp_proxy import client_target
+
+    pins: dict[str, dict[str, str]] = {}
+    async with AsyncExitStack() as stack:
+        for name, server in cfg.servers.items():
+            client = await stack.enter_async_context(Client(client_target(server)))
+            listed = await client.list_tools()
+            pins[name] = {
+                t.name: tool_fingerprint(t.name, t.description, t.input_schema)
+                for t in listed.tools if t.name in cfg.tools and cfg.tools[t.name].server == name
+            }
+    return pins
+
+
+def cmd_pin(args: argparse.Namespace) -> int:
+    cfg = _load(args)
+    lock = cfg.resolve(cfg.lock_path)
+    if lock is None:
+        print("set 'lock_path' in the config first", file=sys.stderr)
+        return 2
+    old = load_pins(lock)
+    new = anyio.run(_discover, cfg)
+    for server, tools in new.items():
+        for tool, fp in tools.items():
+            before = old.get(server, {}).get(tool)
+            state = "new" if before is None else ("unchanged" if before == fp else "CHANGED")
+            print(f"  {server}/{tool}: {state}")
+    if not args.yes:
+        print("review the list above, then re-run with --yes to write the lock file")
+        return 1
+    write_pins(lock, new)
+    print(f"wrote {lock}")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .framework import Guardrails
+    from .gateway.mcp_proxy import MCPGateway, client_target
+
+    g = Guardrails.from_config(args.config)
+    principal = g.config.principal(args.principal)
+    downstream = {name: client_target(s) for name, s in g.config.servers.items()}
+
+    async def main() -> None:
+        async with MCPGateway(g.gateway, principal, downstream) as proxy:
+            await proxy.serve_stdio()
+
+    anyio.run(main)
+    return 0
+
+
+def _approvals(args: argparse.Namespace) -> tuple[GuardrailConfig, ApprovalService]:
+    from .gateway.result_guard import mask_pii
+
+    cfg = _load(args)
+    mask = (lambda s: mask_pii(s)[0]) if cfg.mask_pii_in_audit else None
+    ledger = AuditLedger(cfg.resolve(cfg.audit_path), mask=mask)
+    return cfg, ApprovalService(StateStore(cfg.state_location()), cfg.approvals, ledger=ledger)
+
+
+def _approver(cfg: GuardrailConfig, args: argparse.Namespace) -> VerifiedApprover:
+    """An identity token from the IdP, or (development only) an unverified name."""
+    token = args.token
+    if args.token_file:
+        token = Path(args.token_file).read_text(encoding="utf-8").strip()
+    token = token or os.environ.get("AGENTGUARD_ID_TOKEN")
+    if token:
+        if cfg.approvals.oidc is None:
+            raise IdentityError("OIDC is not configured (approvals.oidc)")
+        return OIDCVerifier(cfg.approvals.oidc, cfg.approvals.approvers).verify(token)
+    if args.approver:
+        if not cfg.approvals.allow_unverified_cli:
+            raise IdentityError("--as is disabled: pass an identity token (--token, --token-file or "
+                                "AGENTGUARD_ID_TOKEN). Development configs may set approvals.allow_unverified_cli.")
+        print("warning: unverified approver identity (development mode)", file=sys.stderr)
+        return VerifiedApprover(args.approver, UNVERIFIED_CLI, f"cli|{args.approver}", mfa=False)
+    raise IdentityError("an identity token is required (--token, --token-file or AGENTGUARD_ID_TOKEN)")
+
+
+def _fmt_request(r: Any) -> str:
+    left = max(0, int(r.expires - time.time()))
+    return (f"{r.id}  {r.status:9} tier {r.tier}  {r.principal} -> {r.tool} "
+            f"{json.dumps(r.arguments, sort_keys=True)}  approvals {len(r.approvers)}/{r.required}"
+            f"{'  expires in ' + str(left) + 's' if r.status == 'pending' else ''}")
+
+
+def cmd_approvals(args: argparse.Namespace) -> int:
+    cfg, svc = _approvals(args)
+    try:
+        if args.action == "list":
+            items = svc.list(None if args.all else "pending")
+            for r in items:
+                print(_fmt_request(r))
+            if not items:
+                print("no pending approvals" if not args.all else "no approvals")
+        elif args.action == "approve":
+            who = _approver(cfg, args)
+            print(f"approver: {who.identity} via {who.method}{' (MFA)' if who.mfa else ''}")
+            print(_fmt_request(svc.approve(args.id, who)))
+        elif args.action == "reject":
+            who = _approver(cfg, args)
+            print(_fmt_request(svc.reject(args.id, who, args.note)))
+    except IdentityError as exc:
+        print(f"identity not verified: {exc}" + (f" ({exc.detail})" if exc.detail != str(exc) else ""),
+              file=sys.stderr)
+        return 1
+    except ApprovalError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_approval_server(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from .approval_server import build_approval_api
+
+    api = build_approval_api(_load(args))
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("warning: serve this behind TLS (reverse proxy / API gateway)", file=sys.stderr)
+    uvicorn.run(api.app(), host=args.host, port=args.port, log_level="info", server_header=False)
+    return 0
+
+
+def cmd_kill(args: argparse.Namespace) -> int:
+    cfg = _load(args)
+    ks = KillSwitch(StateStore(cfg.state_location()))
+    if args.action == "engage":
+        ks.engage(args.scope, args.target or "*", args.reason)
+        print(f"kill switch engaged: {args.scope} {args.target or '*'}")
+    elif args.action == "release":
+        print("released" if ks.release(args.scope, args.target or "*") else "was not engaged")
+    else:
+        rows = ks.status()
+        for r in rows:
+            print(f"{r['scope']:9} {r['target']:20} since {time.ctime(r['engaged_at'])}  {r['reason'] or ''}")
+        if not rows:
+            print("kill switch not engaged")
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    cfg = _load(args)
+    path = cfg.resolve(cfg.audit_path)
+    if path is None or not path.exists():
+        print("no audit file configured or found", file=sys.stderr)
+        return 2
+    ok, bad = AuditLedger(path).verify()
+    if ok:
+        print(f"audit ledger intact: {path}")
+        return 0
+    print(f"AUDIT LEDGER TAMPERED: first bad entry seq={bad}", file=sys.stderr)
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentguard", description="Deterministic guardrails for agentic AI")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def with_config(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        sp.add_argument("--config", "-c", required=True, help="guardrails YAML")
+        return sp
+
+    with_config(sub.add_parser("check", help="validate config and policies")).set_defaults(fn=cmd_check)
+    sp = with_config(sub.add_parser("pin", help="fingerprint downstream tools into the lock file"))
+    sp.add_argument("--yes", action="store_true", help="write the lock file")
+    sp.set_defaults(fn=cmd_pin)
+    sp = with_config(sub.add_parser("serve", help="run the MCP gateway on stdio for one principal"))
+    sp.add_argument("--principal", required=True)
+    sp.set_defaults(fn=cmd_serve)
+
+    sp = with_config(sub.add_parser("approvals", help="human-in-the-loop approvals"))
+    asub = sp.add_subparsers(dest="action", required=True)
+    al = asub.add_parser("list")
+    al.add_argument("--all", action="store_true")
+    for name in ("approve", "reject"):
+        a = asub.add_parser(name)
+        a.add_argument("id")
+        a.add_argument("--token", help="OIDC ID/access token from your identity provider")
+        a.add_argument("--token-file", help="file containing the token")
+        a.add_argument("--as", dest="approver", help="unverified name (only if approvals.allow_unverified_cli)")
+        if name == "reject":
+            a.add_argument("--note")
+    sp.set_defaults(fn=cmd_approvals)
+
+    sp = with_config(sub.add_parser("approval-server", help="authenticated approval API + Slack buttons"))
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8787)
+    sp.set_defaults(fn=cmd_approval_server)
+
+    sp = with_config(sub.add_parser("kill", help="kill switch"))
+    sp.add_argument("action", choices=["engage", "release", "status"])
+    sp.add_argument("--scope", choices=["global", "principal", "tool"], default="global")
+    sp.add_argument("--target")
+    sp.add_argument("--reason")
+    sp.set_defaults(fn=cmd_kill)
+
+    sp = with_config(sub.add_parser("audit", help="audit ledger"))
+    sp.add_argument("action", choices=["verify"])
+    sp.set_defaults(fn=cmd_audit)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,116 @@
+# Example guardrail configuration: IT operations, customer support and payments agents.
+policy_version: "2026.12.0"
+cedar_policies: policies/main.cedar
+state_path: state.db            # shared with the CLI (approvals, kill switch)
+audit_path: audit.jsonl         # hash-chained, verify with: agentguard audit verify
+lock_path: agentguard.lock.json # tool fingerprints, written by: agentguard pin --yes
+require_pins: true
+
+principals:
+  it-ops-agent:
+    roles: [it_ops]
+    tenant: acme
+    clearance: internal
+  support-agent:
+    roles: [support]
+    tenant: acme
+    clearance: confidential
+  finance-agent:
+    roles: [finance]
+    tenant: acme
+    clearance: confidential
+  trainee-agent:
+    roles: [it_ops, trainee]
+    tenant: acme
+    clearance: internal
+
+servers:
+  ops:
+    command: python
+    args: [demo_server.py]
+
+tools:
+  create_ticket:
+    server: ops
+    groups: [it_ops, support]
+    risk_tier: 0
+  restart_server:
+    server: ops
+    groups: [it_ops]
+    risk_tier: 2
+    constraints:
+      properties:
+        host: {pattern: "^[a-z0-9-]{1,63}$"}
+    escalate:
+      - {field: environment, equals: prod, tier: 3}
+  query_complaints:
+    server: ops
+    groups: [support]
+    risk_tier: 0
+    data_classification: confidential
+    tenant_field: tenant_id
+  read_payroll:
+    server: ops
+    groups: [finance]
+    risk_tier: 1
+    data_classification: restricted
+  transfer_funds:
+    server: ops
+    groups: [payments]
+    risk_tier: 1
+    cost_usd: 0.01
+    transaction:
+      amount_field: amount
+      max_per_call: 10000
+      max_per_day: 25000
+      max_calls_per_hour: 20
+    escalate:
+      - {field: amount, greater_than: 1000, tier: 2}
+      - {field: amount, greater_than: 5000, tier: 3}
+  fetch_webpage:
+    server: ops
+    groups: [research]
+    risk_tier: 0
+    data_classification: public
+
+budgets:
+  max_tool_calls: 40
+  max_seconds: 900
+  max_cost_usd: 2.0
+  max_repeated_calls: 3
+  tool_timeout_seconds: 20
+
+approvals:
+  ttl_seconds: 900
+  required_approvals: {2: 1, 3: 2}
+  mfa_required_tiers: [3]        # tier 3 approvals need an MFA-verified sign-in
+  allow_unverified_cli: false    # never true outside local development
+  approvers:                     # identities are matched only after verification
+    # Bind by oidc_subjects (the token's `sub`) where the IdP's email claim is not verified
+    # (e.g. Entra ID). Email matching is skipped when the token says email_verified=false.
+    alice:
+      emails: [alice@example.com]
+      slack_user_ids: [U0ALICE]
+    bob:
+      emails: [bob@example.com]
+      slack_user_ids: [U0BOB]
+    carol:                       # on-call engineer: may approve up to tier 2 only
+      emails: [carol@example.com]
+      max_tier: 2
+  oidc:                          # any OpenID Connect IdP: Entra ID, Okta, Google, Cognito, Keycloak
+    issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
+    audience: api://agentguard-approvals
+    required_group: guardrail-approvers   # Entra ID emits group object ids here
+
+  slack:
+    channel: "#agent-approvals"
+    team_id: T0EXAMPLE
+    assume_mfa: false            # set true only if the workspace enforces SSO + MFA
+
+circuit_breaker:
+  failure_threshold: 3
+  cooldown_seconds: 60
+
+result_guard:
+  mask_pii: true
+  on_injection: flag

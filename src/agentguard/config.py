@@ -1,0 +1,305 @@
+"""Declarative guardrail configuration (YAML), validated strictly.
+
+Unknown keys are rejected so a typo can never silently disable a control.
+Defaults are the *safe* choice: an unconfigured tool is tier 3, pins are required,
+the framework fails closed.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .models import Classification, Principal
+
+_ID = re.compile(r"^[A-Za-z0-9_.:@\-]{1,128}$")
+
+
+def _check_id(value: str, what: str) -> str:
+    if not _ID.match(value):
+        raise ValueError(f"invalid {what} {value!r}: use letters, digits and _ . : @ - (max 128)")
+    return value
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class PrincipalConfig(_Strict):
+    type: Literal["agent", "user", "service"] = "agent"
+    roles: list[str] = Field(default_factory=list)
+    tenant: str | None = None
+    clearance: str = "internal"
+    attributes: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("clearance")
+    @classmethod
+    def _clearance(cls, v: str) -> str:
+        Classification.parse(v)
+        return v
+
+    @field_validator("roles")
+    @classmethod
+    def _roles(cls, v: list[str]) -> list[str]:
+        return [_check_id(r, "role") for r in v]
+
+
+class ServerConfig(_Strict):
+    """A downstream MCP server. Exactly one of command or url."""
+
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] | None = None
+    url: str | None = None
+
+    @model_validator(mode="after")
+    def _one_transport(self) -> ServerConfig:
+        if bool(self.command) == bool(self.url):
+            raise ValueError("server needs exactly one of 'command' or 'url'")
+        return self
+
+
+class TransactionConfig(_Strict):
+    amount_field: str | None = None
+    max_per_call: float | None = Field(default=None, ge=0)
+    max_per_day: float | None = Field(default=None, ge=0)
+    max_calls_per_hour: int | None = Field(default=None, ge=0)
+    max_calls_per_day: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _amount_needed(self) -> TransactionConfig:
+        if (self.max_per_call is not None or self.max_per_day is not None) and not self.amount_field:
+            raise ValueError("amount limits need 'amount_field'")
+        return self
+
+
+class EscalationRule(_Strict):
+    """Raise the risk tier when an argument matches. Rules can only raise, never lower."""
+
+    field: str
+    tier: int = Field(ge=0, le=3)
+    equals: Any = None
+    in_: list[Any] | None = Field(default=None, alias="in")
+    greater_than: float | None = None
+
+    @model_validator(mode="after")
+    def _one_condition(self) -> EscalationRule:
+        given = [self.equals is not None, self.in_ is not None, self.greater_than is not None]
+        if sum(given) != 1:
+            raise ValueError("escalation rule needs exactly one of equals / in / greater_than")
+        return self
+
+
+class ToolConfig(_Strict):
+    server: str | None = None
+    groups: list[str] = Field(default_factory=list)
+    risk_tier: int = Field(default=3, ge=0, le=3)
+    data_classification: str = "internal"
+    tenant_field: str | None = None
+    constraints: dict[str, Any] | None = None
+    input_schema: dict[str, Any] | None = None
+    transaction: TransactionConfig | None = None
+    escalate: list[EscalationRule] = Field(default_factory=list)
+    cost_usd: float = Field(default=0.0, ge=0)
+    timeout_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("data_classification")
+    @classmethod
+    def _classification(cls, v: str) -> str:
+        Classification.parse(v)
+        return v
+
+    @field_validator("groups")
+    @classmethod
+    def _groups(cls, v: list[str]) -> list[str]:
+        return [_check_id(g, "tool group") for g in v]
+
+
+class BudgetConfig(_Strict):
+    max_tool_calls: int = Field(default=50, ge=0)
+    max_seconds: float = Field(default=600, gt=0)
+    max_cost_usd: float = Field(default=10.0, ge=0)
+    max_tokens: int | None = Field(default=None, ge=0)
+    max_repeated_calls: int = Field(default=3, ge=1)
+    tool_timeout_seconds: float = Field(default=30, gt=0)
+    max_argument_bytes: int = Field(default=65536, gt=0)
+
+
+class ApproverConfig(_Strict):
+    """How a human approver is recognised. Matching is on verified identity only."""
+
+    emails: list[str] = Field(default_factory=list)
+    oidc_subjects: list[str] = Field(default_factory=list)
+    slack_user_ids: list[str] = Field(default_factory=list)
+    max_tier: int = Field(default=3, ge=0, le=3)
+
+
+# RFC 8176 authentication method references that indicate a second factor.
+DEFAULT_MFA_AMR = ["mfa", "otp", "hwk", "swk", "sms", "fpt", "face", "iris", "retina", "vbm", "sc", "pop"]
+
+
+class OIDCConfig(_Strict):
+    """Any OpenID Connect identity provider: Entra ID, Okta, Google, Cognito, Keycloak, Auth0..."""
+
+    issuer: str
+    audience: str | list[str]
+    jwks_url: str | None = None  # default: discovered from the issuer
+    algorithms: list[str] = Field(default_factory=lambda: ["RS256", "ES256", "PS256"])
+    email_claim: str = "email"
+    groups_claim: str = "groups"
+    required_group: str | None = None
+    mfa_amr_values: list[str] = Field(default_factory=lambda: list(DEFAULT_MFA_AMR))
+    mfa_acr_values: list[str] = Field(default_factory=list)
+    leeway_seconds: int = Field(default=30, ge=0, le=300)
+    max_token_age_seconds: int = Field(default=3600, gt=0)
+
+    @field_validator("algorithms")
+    @classmethod
+    def _asymmetric_only(cls, v: list[str]) -> list[str]:
+        bad = [a for a in v if a.lower() == "none" or a.upper().startswith("HS")]
+        if bad or not v:
+            raise ValueError(f"only asymmetric JWT algorithms are allowed, got {bad or 'none'}")
+        return v
+
+
+class SlackConfig(_Strict):
+    signing_secret_env: str = "AGENTGUARD_SLACK_SIGNING_SECRET"
+    bot_token_env: str = "AGENTGUARD_SLACK_BOT_TOKEN"
+    channel: str | None = None
+    team_id: str | None = None
+    assume_mfa: bool = False  # only if the workspace enforces SSO with MFA
+    max_request_age_seconds: int = Field(default=300, gt=0, le=600)
+
+
+class ApprovalConfig(_Strict):
+    ttl_seconds: float = Field(default=900, gt=0)
+    required_approvals: dict[int, int] = Field(default_factory=lambda: {2: 1, 3: 2})
+    approvers: dict[str, ApproverConfig] = Field(default_factory=dict)
+    mfa_required_tiers: list[int] = Field(default_factory=lambda: [3])
+    allow_unverified_cli: bool = False  # development only: trusts `--as NAME`
+    oidc: OIDCConfig | None = None
+    slack: SlackConfig | None = None
+
+    @field_validator("approvers", mode="before")
+    @classmethod
+    def _approver_list(cls, v: Any) -> Any:
+        # Accept a plain list of names (no identity bindings) for development configs.
+        if isinstance(v, list):
+            return {name: {} for name in v}
+        return v
+
+    @field_validator("approvers")
+    @classmethod
+    def _approver_ids(cls, v: dict[str, ApproverConfig]) -> dict[str, ApproverConfig]:
+        seen: dict[str, str] = {}
+        for name, a in v.items():
+            _check_id(name, "approver")
+            for key in [*(f"email:{e.lower()}" for e in a.emails), *(f"sub:{s}" for s in a.oidc_subjects),
+                        *(f"slack:{u}" for u in a.slack_user_ids)]:
+                if key in seen and seen[key] != name:
+                    raise ValueError(f"identity {key} is bound to two approvers ({seen[key]}, {name})")
+                seen[key] = name
+        return v
+
+    @field_validator("required_approvals")
+    @classmethod
+    def _tiers(cls, v: dict[int, int]) -> dict[int, int]:
+        for tier, n in v.items():
+            if tier not in (0, 1, 2, 3) or n < 0:
+                raise ValueError("required_approvals maps tier 0-3 to a non-negative count")
+        if v.get(3, 0) < 2:
+            raise ValueError("tier 3 requires four-eyes approval: required_approvals[3] must be >= 2")
+        return v
+
+
+class CircuitBreakerConfig(_Strict):
+    failure_threshold: int = Field(default=5, ge=1)
+    cooldown_seconds: float = Field(default=60, gt=0)
+
+
+class ResultGuardConfig(_Strict):
+    mask_pii: bool = True
+    on_injection: Literal["flag", "block"] = "flag"
+    max_result_chars: int = Field(default=100_000, gt=0)
+
+
+class GuardrailConfig(_Strict):
+    policy_version: str
+    cedar_policies: str | None = None
+    cedar_policy_text: str | None = None
+    state_path: str = ":memory:"
+    audit_path: str | None = None
+    lock_path: str | None = None
+    require_pins: bool = True
+    credential_secret_env: str = "AGENTGUARD_CREDENTIAL_SECRET"
+    credential_ttl_seconds: float = Field(default=60, gt=0)
+    mask_pii_in_audit: bool = True
+    principals: dict[str, PrincipalConfig] = Field(default_factory=dict)
+    servers: dict[str, ServerConfig] = Field(default_factory=dict)
+    tools: dict[str, ToolConfig] = Field(default_factory=dict)
+    budgets: BudgetConfig = Field(default_factory=BudgetConfig)
+    approvals: ApprovalConfig = Field(default_factory=ApprovalConfig)
+    circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
+    result_guard: ResultGuardConfig = Field(default_factory=ResultGuardConfig)
+
+    base_dir: Path = Field(default=Path("."), exclude=True)
+
+    @model_validator(mode="after")
+    def _consistency(self) -> GuardrailConfig:
+        if bool(self.cedar_policies) == bool(self.cedar_policy_text):
+            raise ValueError("give exactly one of 'cedar_policies' (file) or 'cedar_policy_text'")
+        for pid in self.principals:
+            _check_id(pid, "principal id")
+        for name, tool in self.tools.items():
+            _check_id(name, "tool name")
+            if tool.server is not None and tool.server not in self.servers:
+                raise ValueError(f"tool {name!r} references unknown server {tool.server!r}")
+        for approver in self.approvals.approvers:
+            if approver in self.principals:
+                raise ValueError(f"approver {approver!r} is also a principal: agents cannot approve")
+        return self
+
+    # -- loading -------------------------------------------------------------
+
+    @classmethod
+    def load(cls, path: str | Path) -> GuardrailConfig:
+        path = Path(path).resolve()
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        cfg = cls.model_validate(data)
+        cfg.base_dir = path.parent
+        return cfg
+
+    def resolve(self, relative: str | None) -> Path | None:
+        if relative is None:
+            return None
+        p = Path(relative)
+        return p if p.is_absolute() else (self.base_dir / p)
+
+    def policy_text(self) -> str:
+        if self.cedar_policy_text is not None:
+            return self.cedar_policy_text
+        path = self.resolve(self.cedar_policies)
+        assert path is not None
+        return path.read_text(encoding="utf-8")
+
+    def state_location(self) -> str:
+        if self.state_path == ":memory:":
+            return self.state_path
+        return str(self.resolve(self.state_path))
+
+    def principal(self, principal_id: str) -> Principal:
+        if principal_id not in self.principals:
+            raise KeyError(f"unknown principal {principal_id!r}")
+        p = self.principals[principal_id]
+        return Principal(
+            id=principal_id,
+            type=p.type,
+            roles=tuple(p.roles),
+            tenant=p.tenant,
+            clearance=Classification.parse(p.clearance),
+            attributes=dict(p.attributes),
+        )

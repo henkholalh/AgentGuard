@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guardrails architecture</title>
+<meta name="claude:search" content="Architecture and flow diagrams for a portable, cloud-neutral guardrail framework for agentic AI. Shows a deterministic control plane, six policy enforcement points, the tool-call loop with a human approval pause before execution, and a coverage table of the twelve guardrail components. Similar to a system design review or reference architecture.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#e7e4df,#171513);--ink:light-dark(#141414,#ece8e2);--panel:light-dark(#ffffff,#221f1c);
+--soft:light-dark(#d9d4cc,#2c2824);--muted:light-dark(#57524c,#aaa39b);--brick:light-dark(#c8371e,#f06c50);--rule:light-dark(#c9c3ba,#3a3530)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1240px;margin:0 auto;padding:40px 20px 80px}
+h1{font-size:clamp(32px,5vw,50px);line-height:1.05;margin:0 0 14px;max-width:18ch}
+h2{font-size:26px;line-height:1.15;margin:64px 0 8px}
+p{max-width:70ch;margin:0 0 12px}
+.lede{font-size:18px;color:var(--muted);max-width:62ch}
+nav{display:flex;flex-wrap:wrap;gap:6px 20px;margin:22px 0 8px;font-size:15px}
+nav a{color:var(--ink);text-decoration-color:var(--brick);text-underline-offset:4px}
+figure{margin:20px 0 0;background:var(--panel);border:1px solid var(--rule);border-radius:12px;padding:16px}
+.fig{overflow-x:auto}
+.fig svg{display:block;width:100%;height:auto;min-width:860px;color:var(--ink)}
+figcaption{font-size:15px;color:var(--muted);margin-top:12px;max-width:80ch}
+figcaption b{color:var(--ink)}
+svg text{fill:var(--ink);font-family:"Schibsted Grotesk",system-ui,sans-serif}
+.h{font-weight:700;font-size:15px}.s{font-size:12px;fill:var(--muted)}.c{text-anchor:middle}.k{fill:var(--brick)}
+.inv{fill:var(--bg)}.big{font-size:18px;font-weight:700}
+.bx{fill:var(--panel);stroke:var(--ink);stroke-width:1.2}
+.pep{fill:var(--panel);stroke:var(--brick);stroke-width:2.6}
+.ag{fill:var(--soft);stroke:none}
+.pdp{fill:var(--ink)}
+.fr{fill:none;stroke:var(--ink);stroke-width:1}
+.env{fill:none;stroke:var(--brick);stroke-width:1.5;stroke-dasharray:7 5}
+.dsh{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
+.ln{fill:none;stroke:var(--ink);stroke-width:1.5}
+.lk{fill:none;stroke:var(--brick);stroke-width:2}
+.mk{fill:var(--ink)}.mkk{fill:var(--brick)}
+.dia{fill:var(--panel);stroke:var(--ink);stroke-width:1.2}
+.hot{fill:var(--brick)}
+.rules{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px;margin-top:20px}
+.rules div{background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:16px}
+.rules b{display:block;font-size:17px;margin-bottom:4px}
+.rules span{color:var(--muted);font-size:15px}
+table{width:100%;border-collapse:collapse;background:var(--panel);border-radius:12px;overflow:hidden;margin-top:20px;font-size:15px}
+th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-size:14px;color:var(--muted);font-weight:600}
+td:first-child{font-weight:600}
+.tag{display:inline-block;font-size:13px;padding:1px 8px;border-radius:99px;border:1px solid var(--rule);white-space:nowrap}
+.tag.d{border-color:var(--brick);color:var(--brick)}
+ul.check{padding-left:20px;max-width:75ch}ul.check li{margin-bottom:8px}
+.extra{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.extra span{background:var(--panel);border:1px solid var(--rule);border-radius:99px;padding:4px 12px;font-size:15px}
+html{scroll-padding-top:24px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 14px;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--muted);font-weight:400}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<main>
+<h1>The LLM proposes. The control plane decides.</h1>
+<p class="lede">A portable guardrail framework for agentic AI. Deterministic services own every allow/deny decision; enforcement points sit on every path an agent can take; humans approve risky actions before they run.</p>
+<nav>
+<a href="#system">1 · System architecture</a>
+<a href="#flow">2 · Request and tool-call flow</a>
+<a href="#pep4">3 · Inside the Tool/MCP gateway</a>
+<a href="#hitl">4 · Where approval sits</a>
+<a href="#coverage">5 · Coverage of the 12 components</a>
+<a href="#check">6 · Questions to validate</a>
+</nav>
+
+<section id="system">
+<figure>
+<div class="fig">
+<svg viewBox="0 0 1200 750" role="img" aria-label="System architecture: a deterministic control plane with a policy decision point and eight services sits above a data plane where six enforcement points guard ingress, orchestration, inter-agent messages, tools, data and egress. Provider adapters and cross-cutting audit sit below.">
+<defs>
+<marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker>
+</defs>
+<!-- control plane -->
+<rect class="fr" x="20" y="20" width="1020" height="190" rx="10"/>
+<text x="40" y="46"><tspan class="h">Guardrail control plane</tspan><tspan class="s" dx="8">deterministic · no LLM in any decision</tspan></text>
+<rect class="pdp" x="40" y="60" width="210" height="130" rx="8"/>
+<text class="big inv" x="58" y="98">Policy decision</text>
+<text class="big inv" x="58" y="120">point</text>
+<text class="s inv" x="58" y="152">Cedar · versioned · tested</text>
+<text class="s inv" x="58" y="170">allow · deny · approve</text>
+<path class="ln" d="M250,125H270M270,89V161M270,89H290M270,161H290"/>
+<rect class="bx" x="290" y="60" width="175" height="58" rx="6"/><text class="h" x="304" y="84">Authorization</text><text class="s" x="304" y="104">who may act on what</text>
+<rect class="bx" x="475" y="60" width="175" height="58" rx="6"/><text class="h" x="489" y="84">Tool permissions</text><text class="s" x="489" y="104">signed registry · allowlist</text>
+<rect class="bx" x="660" y="60" width="175" height="58" rx="6"/><text class="h" x="674" y="84">Transaction limits</text><text class="s" x="674" y="104">per action · per day</text>
+<rect class="bx" x="845" y="60" width="175" height="58" rx="6"/><text class="h" x="859" y="84">Execution budgets</text><text class="s" x="859" y="104">time · tokens · cost</text>
+<rect class="bx" x="290" y="132" width="175" height="58" rx="6"/><text class="h" x="304" y="156">Access policy</text><text class="s" x="304" y="176">data class · tenancy</text>
+<rect class="bx" x="475" y="132" width="175" height="58" rx="6"/><text class="h" x="489" y="156">Credential broker</text><text class="s" x="489" y="176">short-lived · scoped</text>
+<rect class="bx" x="660" y="132" width="175" height="58" rx="6"/><text class="h" x="674" y="156">Kill switch</text><text class="s" x="674" y="176">circuit breakers</text>
+<rect class="pep" x="845" y="132" width="175" height="58" rx="6"/><text class="h" x="859" y="156">Approval service</text><text class="s" x="859" y="176">HITL · four-eyes</text>
+<rect class="bx" x="1060" y="132" width="120" height="58" rx="6"/><text class="h c" x="1120" y="157">Human</text><text class="h c" x="1120" y="176">approvers</text>
+<path class="ln" d="M1022,161H1058" marker-start="url(#a1)" marker-end="url(#a1)"/>
+<!-- decision link -->
+<path class="ln" d="M600,213V266" marker-start="url(#a1)" marker-end="url(#a1)"/>
+<text class="s" x="614" y="236">every enforcement point asks: allow · deny · require approval</text>
+<text class="s" x="614" y="253">each decision + policy version goes to the audit ledger</text>
+<!-- data plane -->
+<rect class="fr" x="20" y="270" width="1160" height="300" rx="10"/>
+<text x="40" y="296"><tspan class="h">Data plane</tspan><tspan class="s" dx="8">red outline = policy enforcement point (PEP)</tspan></text>
+<rect class="bx" x="40" y="320" width="110" height="60" rx="6"/><text class="h c" x="95" y="345">Caller</text><text class="s c" x="95" y="364">user or system</text>
+<rect class="pep" x="180" y="320" width="160" height="60" rx="6"/><text class="h c" x="260" y="345">PEP1 Ingress</text><text class="s c" x="260" y="364">authn · input guard</text>
+<rect class="pep" x="370" y="320" width="160" height="60" rx="6"/><text class="h c" x="450" y="345">PEP2 Orchestrator</text><text class="s c" x="450" y="364">task · delegation</text>
+<rect class="ag" x="560" y="310" width="260" height="150" rx="8"/>
+<text class="h" x="575" y="333">Agents · sandboxed</text>
+<rect class="bx" x="575" y="345" width="70" height="40" rx="5"/><text class="s c" x="610" y="369">Agent A</text>
+<rect class="bx" x="655" y="345" width="70" height="40" rx="5"/><text class="s c" x="690" y="369">Agent B</text>
+<rect class="bx" x="735" y="345" width="70" height="40" rx="5"/><text class="s c" x="770" y="369">Agent C</text>
+<rect class="pep" x="575" y="400" width="230" height="46" rx="6"/><text class="h c" x="690" y="419">PEP3 Message bus</text><text class="s c" x="690" y="437">signed · schema-checked</text>
+<rect class="pep" x="860" y="320" width="160" height="60" rx="6"/><text class="h c" x="940" y="345">PEP6 Egress</text><text class="s c" x="940" y="364">grounding · PII</text>
+<rect class="hot" x="860" y="400" width="160" height="60" rx="6"/><text class="h c inv" x="940" y="425">PEP4 Tool / MCP</text><text class="s c inv" x="940" y="444">see figure 3</text>
+<rect class="pep" x="860" y="480" width="160" height="60" rx="6"/><text class="h c" x="940" y="505">PEP5 Data</text><text class="s c" x="940" y="524">masking · tenancy</text>
+<rect class="bx" x="1050" y="320" width="110" height="60" rx="6"/><text class="h c" x="1105" y="345">Response</text><text class="s c" x="1105" y="364">to caller</text>
+<rect class="bx" x="1050" y="400" width="110" height="60" rx="6"/><text class="h c" x="1105" y="425">Tools</text><text class="s c" x="1105" y="444">APIs · MCP</text>
+<rect class="bx" x="1050" y="480" width="110" height="60" rx="6"/><text class="h c" x="1105" y="505">Data</text><text class="s c" x="1105" y="524">DB · RAG</text>
+<path class="ln" d="M150,350H178M340,350H368M530,350H558M820,350H858M1020,350H1048M820,430H858" marker-end="url(#a1)"/>
+<path class="ln" d="M790,460V510H858" marker-end="url(#a1)"/>
+<path class="ln" d="M1022,430H1048M1022,510H1048" marker-start="url(#a1)" marker-end="url(#a1)"/>
+<!-- adapters -->
+<rect class="fr" x="20" y="590" width="1160" height="70" rx="10"/>
+<text class="h" x="40" y="620">Provider adapters</text><text class="s" x="40" y="640">one fixed interface per capability</text>
+<rect class="bx" x="300" y="603" width="200" height="44" rx="6"/><text class="h c" x="400" y="630">AWS</text>
+<rect class="bx" x="515" y="603" width="200" height="44" rx="6"/><text class="h c" x="615" y="630">Azure</text>
+<rect class="bx" x="730" y="603" width="200" height="44" rx="6"/><text class="h c" x="830" y="630">Google Cloud</text>
+<rect class="bx" x="945" y="603" width="200" height="44" rx="6"/><text class="h c" x="1045" y="630">Self-hosted</text>
+<!-- cross-cutting -->
+<rect class="dsh" x="20" y="680" width="1160" height="50" rx="10"/>
+<text x="40" y="710"><tspan class="h">Cross-cutting</tspan><tspan class="s" dx="10">tamper-evident audit ledger · OpenTelemetry traces · anomaly alerts · red-team and regression evals · policy versioning</tspan></text>
+</svg>
+</div>
+<figcaption><b>Figure 1. One decision engine, many enforcement points.</b> Agents never call tools, data or other agents directly: every path passes a PEP (red outline), and every PEP asks the policy decision point. The control plane is plain code and Cedar policies, so the same input always gets the same answer. Adapters plug cloud services (secrets, identity, content safety, approvals, audit storage) in behind fixed interfaces, which keeps the core portable.</figcaption>
+</figure>
+</section>
+
+<section id="flow">
+<h2>One request, end to end</h2>
+<p>The agent runs in a loop. Guardrails wrap every turn of that loop, and human approval happens <b>before</b> a tool runs, not after.</p>
+<figure>
+<div class="fig">
+<svg viewBox="0 0 1200 1000" role="img" aria-label="Request flow: ingress check, orchestrator, agent plans, tool gateway checks permission, schema, limits and budget, then risk tier routes high-risk calls to human approval before a scoped credential executes the call; the result is guarded and returned to the agent as data, looping until a final response passes the egress gateway.">
+<defs>
+<marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker>
+<marker id="a2k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkk" d="M0,0L10,5L0,10z"/></marker>
+</defs>
+<rect class="env" x="110" y="244" width="970" height="732" rx="12"/>
+<text class="s k" x="1066" y="266" text-anchor="end">Runtime envelope · time · tokens · cost · iterations · loop detection</text>
+
+<rect class="bx" x="360" y="16" width="160" height="40" rx="20"/><text class="h c" x="440" y="41">Request in</text>
+<rect class="pep" x="270" y="84" width="340" height="60" rx="6"/><text class="h c" x="440" y="109">PEP1 · Ingress gateway</text><text class="s c" x="440" y="128">authn · injection &amp; PII scan · size limits</text>
+<polygon class="dia" points="440,170 510,200 440,230 370,200"/><text class="h c" x="440" y="205">safe?</text>
+<rect class="bx" x="740" y="175" width="320" height="50" rx="6"/><text class="h c" x="900" y="196">Reject + audit + alert</text><text class="s c" x="900" y="214">nothing reaches the agent</text>
+
+<rect class="pep" x="270" y="262" width="340" height="60" rx="6"/><text class="h c" x="440" y="287">PEP2 · Orchestrator</text><text class="s c" x="440" y="306">task check · delegation authz · opens budget</text>
+<rect class="ag" x="270" y="350" width="340" height="60" rx="6"/><text class="h c" x="440" y="375">Agent (LLM) plans next step</text><text class="s c" x="440" y="394">proposes only · holds no credentials</text>
+<polygon class="dia" points="440,438 510,468 440,498 370,468"/><text class="h c" x="440" y="473">tool call?</text>
+<rect class="pep" x="740" y="438" width="320" height="60" rx="6"/><text class="h c" x="900" y="463">PEP6 · Egress gateway</text><text class="s c" x="900" y="482">grounding · toxicity · PII · schema</text>
+<rect class="bx" x="820" y="530" width="160" height="40" rx="20"/><text class="h c" x="900" y="555">Final response</text>
+
+<rect class="pep" x="270" y="528" width="340" height="70" rx="6"/><text class="h c" x="440" y="552">PEP4 · Tool / MCP gateway</text><text class="s c" x="440" y="571">tool permission · parameter schema</text><text class="s c" x="440" y="588">transaction limit · blast radius · budget</text>
+<polygon class="dia" points="440,626 510,656 440,686 370,656"/><text class="h c" x="440" y="661">allowed?</text>
+<rect class="bx" x="740" y="631" width="320" height="50" rx="6"/><text class="h c" x="900" y="652">Deny + audit</text><text class="s c" x="900" y="670">denial reaches the agent as data</text>
+<polygon class="dia" points="440,714 510,744 440,774 370,744"/><text class="h c" x="440" y="749">risk tier?</text>
+<rect class="pep" x="740" y="712" width="320" height="80" rx="6"/><text class="h c" x="900" y="736">Approval service (HITL)</text><text class="s c" x="900" y="756">named approver · four-eyes for tier 3</text><text class="s c" x="900" y="774">rejected or expired → deny</text>
+<rect class="bx" x="270" y="808" width="340" height="60" rx="6"/><text class="h c" x="440" y="833">Credential broker → execute</text><text class="s c" x="440" y="852">single-use token scoped to this call</text>
+<rect class="pep" x="270" y="896" width="340" height="60" rx="6"/><text class="h c" x="440" y="921">Result guard</text><text class="s c" x="440" y="940">injection scan · PII mask · tagged untrusted</text>
+
+<path class="ln" d="M440,56V82M440,144V168M440,230V260M440,322V348M440,410V436M440,498V526M440,598V624M440,686V712M440,774V806M440,868V894M900,498V528" marker-end="url(#a2)"/>
+<path class="ln" d="M510,200H738M510,468H738M510,656H738" marker-end="url(#a2)"/>
+<path class="lk" d="M510,744H738" marker-end="url(#a2k)"/>
+<path class="lk" d="M900,792V838H612" marker-end="url(#a2k)"/>
+<path class="ln" d="M270,926H160V380H268" marker-end="url(#a2)"/>
+<text class="s" x="600" y="192">no</text><text class="s" x="452" y="250">yes</text>
+<text class="s" x="600" y="460">no</text><text class="s" x="452" y="518">yes</text>
+<text class="s" x="600" y="648">no</text><text class="s" x="452" y="704">yes</text>
+<text class="s k" x="560" y="736">tier 2–3</text><text class="s" x="452" y="795">tier 0–1</text>
+<text class="s k" x="760" y="830">approved</text>
+<text class="s" transform="translate(148,660) rotate(-90)" text-anchor="middle">result returns as data · next step</text>
+</svg>
+</div>
+<figcaption><b>Figure 2. The tool-call loop.</b> Everything inside the red dashed envelope counts against the run's budget; a breach trips the circuit breaker, ends the run and escalates. Steps 1–4 in PEP4 and the risk tier are deterministic. The LLM-based checks (injection, grounding, toxicity) can only block or escalate, never allow. Every box writes to the audit ledger.</figcaption>
+</figure>
+</section>
+
+<section id="pep4">
+<h2>Inside the Tool/MCP gateway</h2>
+<p>The agent connects to one MCP endpoint: the gateway. Only the gateway can reach the real tool servers. Most of the deterministic controls run here. This is the part built and tested in milestone 1.</p>
+<figure>
+<div class="fig">
+<svg viewBox="0 0 1200 520" role="img" aria-label="Inside PEP4: the agent's only connection is the gateway. tools/list returns only permitted, pinned tools. tools/call runs eight steps: permission, schema, limits, budget, risk tier with human pause, credential, forward, result guard. The tool registry quarantines changed tools. Every step is audited. The gateway connects to MCP servers and REST APIs; the agent has no direct path to them.">
+<defs>
+<marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker>
+</defs>
+<path class="dsh" d="M100,200V20H1080V138"/>
+<text class="s" x="600" y="14" text-anchor="middle">no direct path from agent to tools</text>
+<path class="lk" d="M590,12L610,28M610,12L590,28"/>
+<rect class="bx" x="20" y="200" width="160" height="80" rx="6"/><text class="h c" x="100" y="234">Agent</text><text class="s c" x="100" y="254">MCP client</text><text class="s c" x="100" y="270">identity fixed at launch</text>
+<path class="ln" d="M180,240H228" marker-end="url(#a4)"/>
+<rect class="pep" x="230" y="40" width="700" height="460" rx="10"/>
+<text class="big" x="250" y="72">PEP4 · Tool / MCP gateway</text>
+<rect class="ag" x="250" y="95" width="120" height="50" rx="6"/><text class="h c" x="310" y="125">tools/list</text>
+<rect class="bx" x="390" y="95" width="520" height="50" rx="6"/><text class="s" x="404" y="116">returns only tools that are configured, pinned, unchanged</text><text class="s" x="404" y="134">and permitted for this principal, each labelled with its risk tier</text>
+<rect class="ag" x="250" y="175" width="120" height="140" rx="6"/><text class="h c" x="310" y="240">tools/call</text><text class="s c" x="310" y="258">8 steps, in order</text>
+<rect class="bx" x="390" y="175" width="125" height="60" rx="6"/><text class="h c" x="452" y="200">1 Permission</text><text class="s c" x="452" y="219">identity + tool</text>
+<rect class="bx" x="521" y="175" width="125" height="60" rx="6"/><text class="h c" x="583" y="200">2 Schema</text><text class="s c" x="583" y="219">arguments + size</text>
+<rect class="bx" x="652" y="175" width="125" height="60" rx="6"/><text class="h c" x="714" y="200">3 Limits</text><text class="s c" x="714" y="219">amount · rate</text>
+<rect class="bx" x="783" y="175" width="125" height="60" rx="6"/><text class="h c" x="845" y="200">4 Budget</text><text class="s c" x="845" y="219">time · cost</text>
+<rect class="hot" x="390" y="255" width="125" height="60" rx="6"/><text class="h c inv" x="452" y="280">5 Risk tier</text><text class="s c inv" x="452" y="299">human pause</text>
+<rect class="bx" x="521" y="255" width="125" height="60" rx="6"/><text class="h c" x="583" y="280">6 Credential</text><text class="s c" x="583" y="299">single-use token</text>
+<rect class="bx" x="652" y="255" width="125" height="60" rx="6"/><text class="h c" x="714" y="280">7 Forward</text><text class="s c" x="714" y="299">timeout · breaker</text>
+<rect class="bx" x="783" y="255" width="125" height="60" rx="6"/><text class="h c" x="845" y="280">8 Result guard</text><text class="s c" x="845" y="299">scan · mask · tag</text>
+<path class="ln" d="M515,205H519M646,205H650M777,205H781M515,285H519M646,285H650M777,285H781" marker-end="url(#a4)"/>
+<path class="ln" d="M845,235V245H452V253" marker-end="url(#a4)"/>
+<rect class="ag" x="250" y="345" width="120" height="50" rx="6"/><text class="h c" x="310" y="375">Registry</text>
+<rect class="bx" x="390" y="345" width="520" height="50" rx="6"/><text class="s" x="404" y="366">lock file pins a hash of name + description + schema for each tool</text><text class="s" x="404" y="384">changed or unpinned → quarantined until a human re-pins it</text>
+<rect class="ag" x="250" y="425" width="120" height="50" rx="6"/><text class="h c" x="310" y="455">Audit</text>
+<rect class="bx" x="390" y="425" width="520" height="50" rx="6"/><text class="s" x="404" y="446">every step and decision → hash-chained ledger</text><text class="s" x="404" y="464">with matched Cedar policy ids and policy version</text>
+<rect class="bx" x="980" y="140" width="200" height="60" rx="6"/><text class="h c" x="1080" y="165">MCP servers</text><text class="s c" x="1080" y="184">Jira · GitHub · DB</text>
+<rect class="bx" x="980" y="240" width="200" height="60" rx="6"/><text class="h c" x="1080" y="265">REST / cloud APIs</text><text class="s c" x="1080" y="284">through adapters</text>
+<path class="ln" d="M932,170H978M932,270H978" marker-end="url(#a4)"/>
+<text class="s" x="955" y="230" text-anchor="middle">pinned</text>
+</svg>
+</div>
+<figcaption><b>Figure 3. PEP4 in detail.</b> A denied call stops at its step, and the agent gets the reason back as data. At step 5, tier 2 and 3 calls wait for human approval bound to the exact arguments. The registry blocks "rug pulls", where a tool's description or schema changes after review. Code: <code>src/agentguard/gateway/</code> and <code>src/agentguard/control_plane/</code>.</figcaption>
+</figure>
+</section>
+
+<section id="hitl">
+<h2>Approval moves before execution</h2>
+<p>The one change to the document's flow that matters most.</p>
+<figure>
+<div class="fig">
+<svg viewBox="0 0 1200 270" role="img" aria-label="Comparison: in the document's flow the human approves after the tool has executed; in the corrected flow the human approves after deterministic checks and before the tool executes.">
+<defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0L10,5L0,10z"/></marker></defs>
+<text class="h" x="20" y="100">In the document</text>
+<rect class="bx" x="200" y="70" width="190" height="50" rx="6"/><text class="h c" x="295" y="100">Agent decides</text>
+<rect class="bx" x="440" y="70" width="190" height="50" rx="6"/><text class="h c" x="535" y="100">Tool executes</text>
+<rect class="bx" x="680" y="70" width="190" height="50" rx="6"/><text class="h c" x="775" y="100">Output check</text>
+<rect class="env" x="920" y="70" width="190" height="50" rx="6"/><text class="h c" x="1015" y="100">Human approves</text>
+<path class="ln" d="M390,95H438M630,95H678M870,95H918" marker-end="url(#a3)"/>
+<text class="s k" x="775" y="146" text-anchor="middle">approval arrives after the server restarted or the order was sent</text>
+<text class="h" x="20" y="225">Corrected</text>
+<rect class="bx" x="200" y="195" width="150" height="50" rx="6"/><text class="h c" x="275" y="225">Agent proposes</text>
+<rect class="bx" x="380" y="195" width="150" height="50" rx="6"/><text class="h c" x="455" y="225">Policy checks</text>
+<rect class="hot" x="560" y="195" width="150" height="50" rx="6"/><text class="h c inv" x="635" y="225">Human approves</text>
+<rect class="bx" x="740" y="195" width="150" height="50" rx="6"/><text class="h c" x="815" y="225">Tool executes</text>
+<rect class="bx" x="920" y="195" width="150" height="50" rx="6"/><text class="h c" x="995" y="225">Result guard</text>
+<path class="ln" d="M350,220H378M530,220H558M710,220H738M890,220H918" marker-end="url(#a3)"/>
+</svg>
+</div>
+<figcaption><b>Figure 4.</b> The human approves the exact plan that will run. Any change to the plan needs a new approval, and an unanswered request expires as a deny.</figcaption>
+</figure>
+</section>
+
+<section>
+<h2>Five rules the whole design rests on</h2>
+<div class="rules">
+<div><b>Code decides</b><span>Authorization, limits, permissions, budgets and access are policy-as-code. Same input, same answer.</span></div>
+<div><b>Models only tighten</b><span>LLM-based checks can block or escalate. They can never turn a deny into an allow.</span></div>
+<div><b>Fail closed</b><span>A guard that errors or times out denies the action.</span></div>
+<div><b>No standing credentials</b><span>Agents hold none. The broker issues a token for one approved call.</span></div>
+<div><b>Outputs are data</b><span>Tool results, retrieved text and other agents' messages never carry authority.</span></div>
+</div>
+</section>
+
+<section id="coverage">
+<h2>All 12 components have a home</h2>
+<p>Each component from the source document, where it is enforced, and what makes the final call.</p>
+<table class="stack">
+<thead><tr><th>Component</th><th>Enforced at</th><th>Decided by</th></tr></thead>
+<tbody>
+<tr><td>1 · Input</td><td>PEP1 Ingress</td><td><span class="tag">classifier flags</span> <span class="tag d">rules decide</span></td></tr>
+<tr><td>2 · Instruction &amp; policy</td><td>PEP2 + policy decision point</td><td><span class="tag d">deterministic</span></td></tr>
+<tr><td>3 · Identity &amp; access</td><td>Authorization, access policy, credential broker</td><td><span class="tag d">deterministic</span></td></tr>
+<tr><td>4 · Tool &amp; action</td><td>PEP4 Tool / MCP gateway</td><td><span class="tag d">deterministic</span></td></tr>
+<tr><td>5 · Data security &amp; privacy</td><td>PEP5 Data gateway</td><td><span class="tag">PII detector</span> <span class="tag d">rules decide</span></td></tr>
+<tr><td>6 · Model output</td><td>PEP6 Egress gateway</td><td><span class="tag">model-assisted</span> <span class="tag d">block or escalate only</span></td></tr>
+<tr><td>7 · Reasoning &amp; decision</td><td>PEP2 goal lock, PEP4 policy check</td><td><span class="tag d">deterministic limits</span></td></tr>
+<tr><td>8 · Multi-agent communication</td><td>PEP3 Message bus</td><td><span class="tag d">deterministic</span></td></tr>
+<tr><td>9 · Runtime &amp; execution</td><td>Execution budgets, runtime envelope</td><td><span class="tag d">deterministic</span></td></tr>
+<tr><td>10 · Human-in-the-loop</td><td>Approval service</td><td><span class="tag d">rules route</span> <span class="tag">human decides</span></td></tr>
+<tr><td>11 · Monitoring &amp; audit</td><td>Audit ledger, traces, alerts</td><td><span class="tag">cross-cutting</span></td></tr>
+<tr><td>12 · Evaluation &amp; governance</td><td>Eval pipeline, policy versioning</td><td><span class="tag d">release gate</span></td></tr>
+</tbody>
+</table>
+<p style="margin-top:20px"><b>Added beyond the document:</b></p>
+<div class="extra"><span>Indirect injection via tool results</span><span>Memory / RAG poisoning on writes</span><span>Signed tool and MCP registry</span><span>Egress network allowlist</span><span>Credential broker</span><span>Kill switch</span><span>Fail-closed rule</span><span>Rollback / compensation</span><span>Standards mapping: OWASP LLM &amp; Agentic, NIST AI RMF, ISO/IEC 42001, EU AI Act</span></div>
+</section>
+
+<section id="check">
+<h2>Questions to test against your instinct</h2>
+<ul class="check">
+<li><b>Gateway, not library.</b> Agents can't bypass a gateway they must route through. Is mandatory routing acceptable for your agent teams?</li>
+<li><b>One control plane.</b> A central decision point is simple to audit but must be highly available. Do you want it replicated per region or per cloud?</li>
+<li><b>Risk tiers.</b> Tier 0 automatic, tier 1 one approval, tier 2 named approver with a diff, tier 3 four-eyes in a change window. Do these match your organization?</li>
+<li><b>Denials go back to the agent.</b> The agent can replan around a deny. Should some denials end the run instead?</li>
+</ul>
+</section>
+</main>
+</body>
+</html>
