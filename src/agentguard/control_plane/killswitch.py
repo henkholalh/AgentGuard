@@ -39,10 +39,13 @@ class KillSwitch:
         return [dict(r) for r in self._store.query("SELECT * FROM kill_switch ORDER BY engaged_at")]
 
     def check(self, call: ToolCall) -> CheckResult:
+        return self.check_for(call.principal.id, call.tool)
+
+    def check_for(self, principal_id: str, tool: str | None = None) -> CheckResult:
         rows = self._store.query(
             "SELECT scope, target, reason FROM kill_switch WHERE scope='global' "
             "OR (scope='principal' AND target=?) OR (scope='tool' AND target=?)",
-            (call.principal.id, call.tool),
+            (principal_id, tool or ""),
         )
         if rows:
             r = rows[0]

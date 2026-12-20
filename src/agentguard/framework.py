@@ -19,6 +19,9 @@ from .control_plane.killswitch import CircuitBreaker, KillSwitch
 from .control_plane.pdp import PolicyDecisionPoint
 from .control_plane.tool_registry import ToolRegistry, load_pins
 from .control_plane.transaction_limits import TransactionLimitService
+from .control_plane.rate_limits import RateLimiter
+from .gateway.egress import EgressGuard
+from .gateway.ingress import IngressGuard
 from .gateway.result_guard import Classifier, ResultGuard, mask_pii
 from .gateway.tool_gateway import ToolGateway
 from .state import StateStore
@@ -41,6 +44,8 @@ class Guardrails:
     guard: ResultGuard
     pdp: PolicyDecisionPoint
     gateway: ToolGateway
+    ingress: IngressGuard
+    egress: EgressGuard
 
     @classmethod
     def from_config(
@@ -50,6 +55,8 @@ class Guardrails:
         credential_secret: bytes | None = None,
         approval_channels: list[ApprovalChannel] | None = None,
         classifiers: list[Classifier] | None = None,
+        input_classifiers: list[Classifier] | None = None,
+        output_classifiers: list[Classifier] | None = None,
     ) -> Guardrails:
         cfg = config if isinstance(config, GuardrailConfig) else GuardrailConfig.load(config)
         store = StateStore(cfg.state_location())
@@ -87,6 +94,8 @@ class Guardrails:
         pdp = PolicyDecisionPoint(cfg, registry, authorizer, access, limits, budgets, killswitch, breaker, approvals)
         gateway = ToolGateway(cfg, pdp, registry, authorizer, limits, budgets, approvals, broker, breaker, guard,
                               ledger)
+        ingress = IngressGuard(cfg.ingress, RateLimiter(store), killswitch, ledger, input_classifiers)
+        egress = EgressGuard(cfg.egress, approvals, killswitch, ledger, output_classifiers)
         ledger.append("framework.started", policy_version=cfg.policy_version, tools=sorted(cfg.tools))
         return cls(cfg, store, ledger, registry, authorizer, access, limits, budgets, approvals, broker, killswitch,
-                   breaker, guard, pdp, gateway)
+                   breaker, guard, pdp, gateway, ingress, egress)

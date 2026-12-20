@@ -5,6 +5,7 @@
   agentguard serve     --config guardrails.yaml --principal it-ops-agent
   agentguard approvals list|approve|reject ...             # human-in-the-loop (identity token required)
   agentguard approval-server --config guardrails.yaml      # OIDC-authenticated API + Slack buttons
+  agentguard guard-server    --config guardrails.yaml      # ingress/egress guards over HTTP
   agentguard kill      engage|release|status ...           # corrective control
   agentguard audit     verify --config guardrails.yaml
 """
@@ -180,6 +181,21 @@ def cmd_approvals(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_guard_server(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from .framework import Guardrails
+    from .guard_server import GuardAPI
+
+    token = os.environ.get("AGENTGUARD_SERVICE_TOKEN")
+    if not token:
+        print("set AGENTGUARD_SERVICE_TOKEN (32+ characters) for callers to authenticate", file=sys.stderr)
+        return 2
+    api = GuardAPI(Guardrails.from_config(args.config), token)
+    uvicorn.run(api.app(), host=args.host, port=args.port, log_level="info", server_header=False)
+    return 0
+
+
 def cmd_approval_server(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -257,6 +273,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8787)
     sp.set_defaults(fn=cmd_approval_server)
+
+    sp = with_config(sub.add_parser("guard-server", help="ingress (PEP1) and egress (PEP6) guards over HTTP"))
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8790)
+    sp.set_defaults(fn=cmd_guard_server)
 
     sp = with_config(sub.add_parser("kill", help="kill switch"))
     sp.add_argument("action", choices=["engage", "release", "status"])

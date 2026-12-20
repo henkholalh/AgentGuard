@@ -227,6 +227,81 @@ class ResultGuardConfig(_Strict):
     max_result_chars: int = Field(default=100_000, gt=0)
 
 
+def _check_patterns(v: dict[str, str]) -> dict[str, str]:
+    for name, pattern in v.items():
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"deny pattern {name!r} is not a valid regex: {exc}") from exc
+    return v
+
+
+class RateLimitConfig(_Strict):
+    per_minute: int | None = Field(default=30, ge=1)
+    per_hour: int | None = Field(default=500, ge=1)
+
+
+class IngressConfig(_Strict):
+    """PEP1: what may reach an agent from users and external systems."""
+
+    max_chars: int = Field(default=32_000, gt=0)
+    max_tokens_estimate: int = Field(default=8_000, gt=0)  # ~4 characters per token
+    on_injection: Literal["block", "flag"] = "block"
+    on_classifier: Literal["block", "flag"] = "block"
+    pii: Literal["mask", "block", "allow"] = "mask"
+    secrets: Literal["block", "mask"] = "block"
+    deny_patterns: dict[str, str] = Field(default_factory=dict)  # name -> regex: unsupported/forbidden requests
+    rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
+
+    @field_validator("deny_patterns")
+    @classmethod
+    def _compile(cls, v: dict[str, str]) -> dict[str, str]:
+        return _check_patterns(v)
+
+
+class GroundingConfig(_Strict):
+    enabled: bool = True
+    min_sentence_words: int = Field(default=6, ge=1)
+    sentence_support: float = Field(default=0.4, ge=0, le=1)   # share of a sentence's content words found in sources
+    min_supported_share: float = Field(default=0.7, ge=0, le=1)  # share of sentences that must be supported
+    check_numbers: bool = True                                    # numbers must appear in the sources
+    action: Literal["flag", "review", "block"] = "review"
+
+
+class CitationConfig(_Strict):
+    pattern: str = r"\[(?:source:\s*)?(?P<id>[A-Za-z0-9_.:\-]{1,64})\]"
+    required: bool = False
+    action: Literal["flag", "review", "block"] = "block"  # citing a source that was never retrieved
+
+    @field_validator("pattern")
+    @classmethod
+    def _has_id_group(cls, v: str) -> str:
+        if "id" not in re.compile(v).groupindex:
+            raise ValueError("citation pattern needs a named group 'id'")
+        return v
+
+
+class EgressConfig(_Strict):
+    """PEP6: what an agent may return to users or downstream systems."""
+
+    max_chars: int = Field(default=50_000, gt=0)
+    pii: Literal["mask", "block", "review", "allow"] = "mask"
+    secrets: Literal["block", "mask"] = "block"
+    on_injection: Literal["flag", "block"] = "flag"
+    on_classifier: Literal["flag", "review", "block"] = "review"
+    deny_patterns: dict[str, str] = Field(default_factory=dict)
+    schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)  # named JSON Schemas for structured output
+    on_schema_violation: Literal["block", "review"] = "block"
+    grounding: GroundingConfig = Field(default_factory=GroundingConfig)
+    citations: CitationConfig = Field(default_factory=CitationConfig)
+    review_tier: int = Field(default=2, ge=1, le=3)
+
+    @field_validator("deny_patterns")
+    @classmethod
+    def _compile(cls, v: dict[str, str]) -> dict[str, str]:
+        return _check_patterns(v)
+
+
 class GuardrailConfig(_Strict):
     policy_version: str
     cedar_policies: str | None = None
@@ -245,6 +320,8 @@ class GuardrailConfig(_Strict):
     approvals: ApprovalConfig = Field(default_factory=ApprovalConfig)
     circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
     result_guard: ResultGuardConfig = Field(default_factory=ResultGuardConfig)
+    ingress: IngressConfig = Field(default_factory=IngressConfig)
+    egress: EgressConfig = Field(default_factory=EgressConfig)
 
     base_dir: Path = Field(default=Path("."), exclude=True)
 

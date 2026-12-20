@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS nonces (
     expires REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS rate_events (
+    key TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rate_events_key ON rate_events(key, ts);
+
 CREATE TABLE IF NOT EXISTS breakers (
     tool TEXT PRIMARY KEY,
     failures INTEGER NOT NULL,

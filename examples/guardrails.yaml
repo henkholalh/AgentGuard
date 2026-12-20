@@ -114,3 +114,30 @@ circuit_breaker:
 result_guard:
   mask_pii: true
   on_injection: flag
+
+ingress:                         # PEP1: what may reach an agent
+  max_chars: 16000
+  on_injection: block
+  pii: mask                      # mask before text reaches an external LLM
+  secrets: block
+  deny_patterns:
+    medical_or_legal_advice: '\b(diagnos\w*|prescri\w*|legal advice|sue)\b'
+  rate_limit: {per_minute: 20, per_hour: 300}
+
+egress:                          # PEP6: what an agent may return
+  pii: mask
+  secrets: block
+  on_injection: flag
+  schemas:
+    ticket_triage:
+      type: object
+      required: [severity, summary]
+      additionalProperties: false
+      properties:
+        severity: {enum: [low, medium, high, critical]}
+        summary: {type: string, maxLength: 300}
+  grounding:
+    action: review               # unsupported answers wait for a verified human
+  citations:
+    action: block                # citing a document that was never retrieved
+  review_tier: 2

@@ -22,7 +22,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 ## Status
 
 **Milestone 1: control plane and Tool/MCP gateway (PEP4).** Working and tested.
-**Milestone 2: approval channel with verified identity.** Working and tested (97 tests).
+**Milestone 2: approval channel with verified identity.** Working and tested.
+**Milestone 3: ingress (PEP1) and egress (PEP6) guards.** Working and tested (136 tests in total).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -35,6 +36,9 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 | Approval service (HITL) | `control_plane/approvals.py` | plan-hash bound, single-use, expiring, four-eyes for tier 3, verified approvers only |
 | Approver identity | `identity/oidc.py`, `identity/slack.py` | OIDC tokens from any IdP (signature, issuer, audience, age, group, MFA); signed Slack requests |
 | Approval server | `approval_server.py` | OIDC-protected REST API + Slack interactive buttons |
+| Ingress guard (PEP1) | `gateway/ingress.py` | rate limits, size limits, injection, deny patterns, secrets, PII masking |
+| Egress guard (PEP6) | `gateway/egress.py` | leaks, JSON Schema, citation check, grounding score, human review |
+| Guard sidecar | `guard_server.py` | PEP1 + PEP6 over HTTP for agents in any language |
 | Credential broker | `control_plane/credentials.py` | single-use HMAC tokens bound to the exact call |
 | Kill switch, circuit breaker | `control_plane/killswitch.py` | operator stop (global / principal / tool), auto-open on failures |
 | Tool/MCP gateway (PEP4) | `gateway/tool_gateway.py`, `gateway/mcp_proxy.py` | the enforcement pipeline + MCP proxy |
@@ -68,7 +72,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 97 tests
+pytest                          # 136 tests
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -90,6 +94,7 @@ agentguard approvals -c guardrails.yaml list
 agentguard approvals -c guardrails.yaml approve <id> --token-file ~/.agentguard/id_token
 agentguard approvals -c guardrails.yaml reject  <id> --token "$ID_TOKEN" --note "outside change window"
 agentguard approval-server -c guardrails.yaml --port 8787   # REST API + Slack buttons (put TLS in front)
+AGENTGUARD_SERVICE_TOKEN=... agentguard guard-server -c guardrails.yaml --port 8790   # ingress/egress sidecar
 agentguard kill      -c guardrails.yaml engage --scope principal --target finance-agent --reason "incident 42"
 agentguard kill      -c guardrails.yaml release --scope principal --target finance-agent
 agentguard audit     -c guardrails.yaml verify
@@ -116,6 +121,35 @@ Risk tiers:
 | 3 | destructive / production | two distinct approvers (four-eyes) |
 
 Escalation rules raise a tier from the call's arguments (for example `environment: prod` → tier 3, `amount > 5000` → tier 3). They can never lower it.
+
+## Ingress and egress guards
+
+**PEP1, ingress.** This runs before any text reaches an agent or an external LLM. It enforces, in order:
+1. kill switch
+2. per-caller rate limits (per minute and per hour)
+3. size and token-estimate limits
+4. stripping hidden Unicode
+5. prompt-injection detection
+6. deny patterns, for requests you don't support
+7. secrets: blocked
+8. PII: masked, or blocked if you configure it that way
+
+**PEP6, egress.** This checks the agent's final answer. It covers:
+- secret and PII leaks
+- deny patterns
+- injection text aimed at downstream agents
+- **structured output**, validated against named JSON Schemas
+- **citations**: a cited id that wasn't among the retrieved sources is treated as fabricated and blocked
+- **grounding**: each sentence is scored against the sources, and numbers must appear in the sources
+
+Each finding maps to an action: `flag`, `mask`, `review` or `block`. The strictest action wins. `review` opens a request in the verified approval channel, bound to the exact response text. After a human approves, the same response is released once.
+
+```python
+r = guardrails.ingress.inspect("user-17", user_text)          # r.decision, r.text (sanitized), r.reasons
+r = guardrails.egress.inspect(agent, answer, run_id=run, sources=[Source("kb-40", doc)], schema="ticket_triage")
+```
+
+The grounding check is deterministic word overlap, with light stemming and number checks. On the regression set it lets paraphrased answers through and catches invented facts and wrong numbers. It does not understand meaning, so for semantic grounding or toxicity, add model classifiers (`output_classifiers=[...]`). Like every classifier here, they can only tighten a decision.
 
 ## Human approval with verified identity
 
@@ -186,10 +220,9 @@ The core (control plane, gateway, ledger) is cloud-neutral Python. Provider serv
 
 ## Roadmap
 
-1. **Ingress and egress gateways (PEP1, PEP6).** Input injection screening, PII, size limits; grounding and output checks.
-2. **Message bus for agent-to-agent traffic (PEP3).** Signed messages, schema checks, delegation authorization, circular-delegation detection.
-3. **Data gateway (PEP5).** Row/field filtering, memory and RAG write protection.
-4. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
-5. **More approval channels.** Teams, plus a web approval page with sign-in.
-6. **Observability.** OpenTelemetry export, anomaly alerts.
-7. **Evaluation pipeline.** Red-team and regression suites as a release gate.
+1. **Message bus for agent-to-agent traffic (PEP3).** Signed messages, schema checks, delegation authorization, circular-delegation detection.
+2. **Data gateway (PEP5).** Row/field filtering, memory and RAG write protection.
+3. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
+4. **More approval channels.** Teams, plus a web approval page with sign-in.
+5. **Observability.** OpenTelemetry export, anomaly alerts.
+6. **Evaluation pipeline.** Red-team and regression suites as a release gate.
