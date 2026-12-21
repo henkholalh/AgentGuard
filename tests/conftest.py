@@ -19,7 +19,7 @@ def approver(name: str, mfa: bool = True, method: str = TEST) -> VerifiedApprove
 POLICIES = """
 @id("ops") permit (principal in Role::"ops", action == Action::"call_tool", resource in ToolGroup::"ops");
 @id("pay") permit (principal in Role::"finance", action == Action::"call_tool", resource in ToolGroup::"payments");
-@id("clearance") forbid (principal, action, resource) when { resource.classification > principal.clearance };
+@id("clearance") forbid (principal, action == Action::"call_tool", resource) when { resource.classification > principal.clearance };
 @id("trainee") forbid (principal in Role::"trainee", action, resource) when { context.risk_tier >= 3 };
 """
 

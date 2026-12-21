@@ -7,6 +7,11 @@ lock_path: agentguard.lock.json # tool fingerprints, written by: agentguard pin 
 require_pins: true
 
 principals:
+  orchestrator:
+    roles: [orchestrator]
+    tenant: acme
+    clearance: confidential
+    # public_key: <from `agentguard keys generate --principal orchestrator`>
   it-ops-agent:
     roles: [it_ops]
     tenant: acme
@@ -141,3 +146,15 @@ egress:                          # PEP6: what an agent may return
   citations:
     action: block                # citing a document that was never retrieved
   review_tier: 2
+
+bus:                             # PEP3: agent-to-agent messages
+  max_delegation_depth: 3
+  max_delegations_per_run: 25
+  on_injection: flag
+  tasks:
+    summarize_ticket:
+      input:  {type: object, required: [ticket_id], properties: {ticket_id: {type: string}}}
+      output: {type: object, required: [summary], properties: {summary: {type: string, maxLength: 1000}}}
+    diagnose:
+      input:  {type: object, required: [host], properties: {host: {type: string, pattern: "^[a-z0-9-]{1,63}$"}}}
+      output: {type: object}

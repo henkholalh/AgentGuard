@@ -35,6 +35,20 @@ class PrincipalConfig(_Strict):
     tenant: str | None = None
     clearance: str = "internal"
     attributes: dict[str, Any] = Field(default_factory=dict)
+    public_key: str | None = None  # Ed25519, base64url raw 32 bytes: signs inter-agent messages
+
+    @field_validator("public_key")
+    @classmethod
+    def _key(cls, v: str | None) -> str | None:
+        if v is not None:
+            import base64
+            try:
+                raw = base64.urlsafe_b64decode(v + "=" * (-len(v) % 4))
+            except ValueError as exc:
+                raise ValueError("public_key must be base64url") from exc
+            if len(raw) != 32:
+                raise ValueError("public_key must be a raw 32-byte Ed25519 key (base64url)")
+        return v
 
     @field_validator("clearance")
     @classmethod
@@ -302,6 +316,34 @@ class EgressConfig(_Strict):
         return _check_patterns(v)
 
 
+class TaskConfig(_Strict):
+    """A delegable task type between agents, with JSON Schemas for its input and result."""
+
+    input: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
+    output: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
+
+
+class BusConfig(_Strict):
+    """PEP3: agent-to-agent messages."""
+
+    signing_key_env: str = "AGENTGUARD_BUS_SIGNING_KEY"
+    max_message_bytes: int = Field(default=262_144, gt=0)
+    max_age_seconds: int = Field(default=120, gt=0, le=3600)
+    max_delegation_depth: int = Field(default=4, ge=1, le=32)
+    max_delegations_per_run: int = Field(default=50, ge=1)
+    require_known_tasks: bool = True
+    tasks: dict[str, TaskConfig] = Field(default_factory=dict)
+    on_injection: Literal["flag", "block"] = "flag"
+    mask_pii: bool = False
+
+    @field_validator("tasks")
+    @classmethod
+    def _task_ids(cls, v: dict[str, TaskConfig]) -> dict[str, TaskConfig]:
+        for name in v:
+            _check_id(name, "task name")
+        return v
+
+
 class GuardrailConfig(_Strict):
     policy_version: str
     cedar_policies: str | None = None
@@ -322,6 +364,7 @@ class GuardrailConfig(_Strict):
     result_guard: ResultGuardConfig = Field(default_factory=ResultGuardConfig)
     ingress: IngressConfig = Field(default_factory=IngressConfig)
     egress: EgressConfig = Field(default_factory=EgressConfig)
+    bus: BusConfig = Field(default_factory=BusConfig)
 
     base_dir: Path = Field(default=Path("."), exclude=True)
 

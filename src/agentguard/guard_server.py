@@ -1,8 +1,10 @@
-"""Guard sidecar: PEP1 (ingress) and PEP6 (egress) over HTTP for agents in any language.
+"""Guard sidecar: PEP1 (ingress), PEP3 (message bus) and PEP6 (egress) over HTTP for agents in any language.
 
   POST /v1/ingress/inspect  {"caller": "user-42", "text": "...", "run_id": "...", "channel": "user"}
   POST /v1/egress/inspect   {"principal": "support-agent", "text": "...", "run_id": "...",
                              "sources": [{"id": "kb-12", "text": "..."}], "schema": "ticket_summary"}
+  POST /v1/bus/relay        a signed agent-to-agent envelope (PEP3); returns the countersigned delivery
+  GET  /v1/bus/public-key   the key agents use to verify deliveries
 
 Callers authenticate with a service token (`Authorization: Bearer <token>`,
 token from AGENTGUARD_SERVICE_TOKEN). Run it as a sidecar on localhost or
@@ -93,9 +95,24 @@ class GuardAPI:
                                        schema=schema)
         return JSONResponse(result.to_dict(), status_code=200)
 
+    async def bus_relay(self, request: Request) -> Response:
+        if not self._authorized(request):
+            return self._deny(request)
+        try:
+            envelope = await self._json(request)
+        except ValueError:
+            return JSONResponse({"error": "expected a JSON envelope"}, status_code=400)
+        result = self.g.bus.relay(envelope)
+        return JSONResponse(result.to_dict(), status_code=200 if result.ok else 403)
+
+    async def bus_key(self, request: Request) -> Response:
+        return JSONResponse({"public_key": self.g.bus.public_key, "algorithm": "Ed25519"})
+
     def app(self) -> Starlette:
         return Starlette(routes=[
             Route("/healthz", self.health),
+            Route("/v1/bus/relay", self.bus_relay, methods=["POST"]),
+            Route("/v1/bus/public-key", self.bus_key, methods=["GET"]),
             Route("/v1/ingress/inspect", self.ingress, methods=["POST"]),
             Route("/v1/egress/inspect", self.egress, methods=["POST"]),
         ])

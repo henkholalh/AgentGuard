@@ -19,6 +19,8 @@ from .control_plane.killswitch import CircuitBreaker, KillSwitch
 from .control_plane.pdp import PolicyDecisionPoint
 from .control_plane.tool_registry import ToolRegistry, load_pins
 from .control_plane.transaction_limits import TransactionLimitService
+from .bus.keys import generate_keypair
+from .bus.message_bus import MessageBus
 from .control_plane.rate_limits import RateLimiter
 from .gateway.egress import EgressGuard
 from .gateway.ingress import IngressGuard
@@ -46,6 +48,7 @@ class Guardrails:
     gateway: ToolGateway
     ingress: IngressGuard
     egress: EgressGuard
+    bus: MessageBus
 
     @classmethod
     def from_config(
@@ -57,6 +60,7 @@ class Guardrails:
         classifiers: list[Classifier] | None = None,
         input_classifiers: list[Classifier] | None = None,
         output_classifiers: list[Classifier] | None = None,
+        bus_signing_key: str | None = None,
     ) -> Guardrails:
         cfg = config if isinstance(config, GuardrailConfig) else GuardrailConfig.load(config)
         store = StateStore(cfg.state_location())
@@ -96,6 +100,14 @@ class Guardrails:
                               ledger)
         ingress = IngressGuard(cfg.ingress, RateLimiter(store), killswitch, ledger, input_classifiers)
         egress = EgressGuard(cfg.egress, approvals, killswitch, ledger, output_classifiers)
+        if bus_signing_key is None:
+            bus_signing_key = os.environ.get(cfg.bus.signing_key_env)
+            if not bus_signing_key:
+                bus_signing_key = generate_keypair()[0]
+                if any(p.public_key for p in cfg.principals.values()):
+                    print(f"agentguard: {cfg.bus.signing_key_env} not set; using an ephemeral bus key "
+                          "(agents cannot verify deliveries across restarts)", file=sys.stderr)
+        bus = MessageBus(cfg, store, authorizer, killswitch, ledger, bus_signing_key)
         ledger.append("framework.started", policy_version=cfg.policy_version, tools=sorted(cfg.tools))
         return cls(cfg, store, ledger, registry, authorizer, access, limits, budgets, approvals, broker, killswitch,
-                   breaker, guard, pdp, gateway, ingress, egress)
+                   breaker, guard, pdp, gateway, ingress, egress, bus)

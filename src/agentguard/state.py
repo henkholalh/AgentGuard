@@ -60,6 +60,22 @@ CREATE TABLE IF NOT EXISTS rate_events (
 );
 CREATE INDEX IF NOT EXISTS rate_events_key ON rate_events(key, ts);
 
+CREATE TABLE IF NOT EXISTS bus_messages (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    task TEXT,
+    parent_id TEXT,
+    chain TEXT NOT NULL,
+    classification INTEGER NOT NULL,
+    provenance TEXT NOT NULL,
+    answered INTEGER NOT NULL DEFAULT 0,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bus_messages_run ON bus_messages(run_id, kind);
+
 CREATE TABLE IF NOT EXISTS breakers (
     tool TEXT PRIMARY KEY,
     failures INTEGER NOT NULL,

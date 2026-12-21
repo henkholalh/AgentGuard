@@ -225,6 +225,23 @@ def cmd_kill(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_keys(args: argparse.Namespace) -> int:
+    from .bus.keys import generate_keypair
+
+    private, public = generate_keypair()
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(private + "\n")
+        print(f"private key written to {out} (mode 600); keep it with the agent only")
+    else:
+        print(f"private key (store in the agent's secret store, never in config): {private}")
+    print(f"public key (put in principals.{args.principal or '<agent>'}.public_key): {public}")
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     cfg = _load(args)
     path = cfg.resolve(cfg.audit_path)
@@ -285,6 +302,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--target")
     sp.add_argument("--reason")
     sp.set_defaults(fn=cmd_kill)
+
+    sp = sub.add_parser("keys", help="generate an Ed25519 key pair for an agent or the bus")
+    sp.add_argument("action", choices=["generate"])
+    sp.add_argument("--principal", help="agent id, for the printed config hint")
+    sp.add_argument("--out", help="write the private key to this file (mode 600, must not exist)")
+    sp.set_defaults(fn=cmd_keys)
 
     sp = with_config(sub.add_parser("audit", help="audit ledger"))
     sp.add_argument("action", choices=["verify"])

@@ -189,6 +189,45 @@ async def main() -> None:
             print(f"  {'after review':20} {released.decision:6} released by "
                   f"{released.findings['released_by_review']['approvers']}")
 
+    # --- PEP3 message bus ----------------------------------------------------
+    from agentguard.bus import AgentClient, generate_keypair
+
+    heading("PEP3 message bus: signed, authorized delegation between agents")
+    keypairs = {a: generate_keypair() for a in ("orchestrator", "support-agent", "it-ops-agent", "finance-agent")}
+    principals = {pid: (p.model_copy(update={"public_key": keypairs[pid][1]}) if pid in keypairs else p)
+                  for pid, p in cfg.principals.items()}
+    bus_cfg = cfg.model_copy(update={"principals": principals})
+    gb = Guardrails.from_config(bus_cfg, credential_secret=b"demo-secret-demo-secret-demo-secret!",
+                                approval_channels=[], bus_signing_key=generate_keypair()[0])
+    agents = {a: AgentClient(a, keypairs[a][0], gb.bus.public_key) for a in keypairs}
+
+    def relay(label, env):
+        r = gb.bus.relay(env)
+        print(f"  {label:44} {r.status:9} {r.reasons or ''}")
+        return agents[env["to"]].receive(r.delivered) if r.ok else None
+
+    m1 = relay("orchestrator -> support: summarize_ticket",
+               agents["orchestrator"].delegate("support-agent", task="summarize_ticket",
+                                               payload={"ticket_id": "T-88"}, run_id="bus-demo"))
+    m2 = relay("support -> it-ops: diagnose (sub-delegation)",
+               agents["support-agent"].delegate("it-ops-agent", task="diagnose", payload={"host": "web-01"},
+                                                run_id="bus-demo", parent=m1))
+    print(f"  {'':44} chain {m2.chain}, provenance {[p['agent'] for p in m2.provenance]}")
+    relay("it-ops -> support: circular delegation",
+          agents["it-ops-agent"].delegate("support-agent", task="diagnose", payload={"host": "web-01"},
+                                          run_id="bus-demo", parent=m2))
+    relay("support -> finance: forbidden by policy",
+          agents["support-agent"].delegate("finance-agent", task="diagnose", payload={"host": "x"},
+                                           run_id="bus-demo", parent=m1))
+    impostor = AgentClient("orchestrator", keypairs["it-ops-agent"][0], gb.bus.public_key)
+    relay("it-ops pretending to be orchestrator",
+          impostor.delegate("support-agent", task="summarize_ticket", payload={"ticket_id": "T-1"},
+                            run_id="bus-demo"))
+    relay("it-ops -> support: result for diagnose", agents["it-ops-agent"].reply(m2, payload={"status": "healthy"}))
+    relay("it-ops -> support: second result", agents["it-ops-agent"].reply(m2, payload={"status": "again"}))
+    relay("support -> orchestrator: summary", agents["support-agent"].reply(
+        m1, payload={"summary": "Web-01 healthy; ticket caused by client DNS."}))
+
     # --- Supply chain: tool definition changed after pinning -----------------
     heading("Rug pull: a tool's description changes after it was pinned")
     tampered = build_server()

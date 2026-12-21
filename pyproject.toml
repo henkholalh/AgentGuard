@@ -12,6 +12,10 @@ dependencies = [
   "pyyaml>=6.0",
   "jsonschema>=4.21",
   "anyio>=4.0",
+  "pyjwt>=2.8",
+  "cryptography>=42",
+  "starlette>=0.37",
+  "uvicorn>=0.29",
 ]
 
 [project.optional-dependencies]

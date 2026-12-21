@@ -25,3 +25,21 @@ when { resource.classification > principal.clearance };
 @id("no-tier3-for-trainees")
 forbid (principal in Role::"trainee", action == Action::"call_tool", resource)
 when { context.risk_tier >= 3 };
+
+// --- Agent-to-agent delegation (PEP3 message bus) ---------------------------
+// Context available: context.task, context.depth (chain length), context.root (no parent).
+// Resource is the recipient agent, with its roles as parents.
+
+// Only the orchestrator starts delegation chains, and only to support or IT agents.
+@id("orchestrator-starts-chains")
+permit (principal in Role::"orchestrator", action == Action::"delegate", resource)
+when { context.root && (resource in Role::"support" || resource in Role::"it_ops") };
+
+// Support may ask IT ops for a diagnostic as part of a task it was given.
+@id("support-asks-it-for-diagnostics")
+permit (principal in Role::"support", action == Action::"delegate", resource in Role::"it_ops")
+when { !context.root && context.task == "diagnose" };
+
+// Nobody delegates to the finance agent through the bus.
+@id("finance-is-not-a-delegate")
+forbid (principal, action == Action::"delegate", resource in Role::"finance");

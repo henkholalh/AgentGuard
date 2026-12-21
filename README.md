@@ -23,7 +23,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 
 **Milestone 1: control plane and Tool/MCP gateway (PEP4).** Working and tested.
 **Milestone 2: approval channel with verified identity.** Working and tested.
-**Milestone 3: ingress (PEP1) and egress (PEP6) guards.** Working and tested (136 tests in total).
+**Milestone 3: ingress (PEP1) and egress (PEP6) guards.** Working and tested.
+**Milestone 4: agent-to-agent message bus (PEP3).** Working and tested (155 tests in total).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -38,7 +39,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 | Approval server | `approval_server.py` | OIDC-protected REST API + Slack interactive buttons |
 | Ingress guard (PEP1) | `gateway/ingress.py` | rate limits, size limits, injection, deny patterns, secrets, PII masking |
 | Egress guard (PEP6) | `gateway/egress.py` | leaks, JSON Schema, citation check, grounding score, human review |
-| Guard sidecar | `guard_server.py` | PEP1 + PEP6 over HTTP for agents in any language |
+| Message bus (PEP3) | `bus/message_bus.py`, `bus/agent.py` | Ed25519-signed envelopes, Cedar `delegate`, bus-computed chains, loop/depth/run limits, tenancy, classification lineage, countersigned delivery with provenance |
+| Guard sidecar | `guard_server.py` | PEP1 + PEP3 + PEP6 over HTTP for agents in any language |
 | Credential broker | `control_plane/credentials.py` | single-use HMAC tokens bound to the exact call |
 | Kill switch, circuit breaker | `control_plane/killswitch.py` | operator stop (global / principal / tool), auto-open on failures |
 | Tool/MCP gateway (PEP4) | `gateway/tool_gateway.py`, `gateway/mcp_proxy.py` | the enforcement pipeline + MCP proxy |
@@ -72,7 +74,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 136 tests
+pytest                          # 155 tests
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -151,6 +153,31 @@ r = guardrails.egress.inspect(agent, answer, run_id=run, sources=[Source("kb-40"
 
 The grounding check is deterministic word overlap, with light stemming and number checks. On the regression set it lets paraphrased answers through and catches invented facts and wrong numbers. It does not understand meaning, so for semantic grounding or toxicity, add model classifiers (`output_classifiers=[...]`). Like every classifier here, they can only tighten a decision.
 
+## Agent-to-agent messages (PEP3)
+
+Agents never message each other directly. The sender signs an envelope with its own Ed25519 key and hands it to the bus. The bus checks it and returns a **countersigned delivery**, which any transport can carry: Service Bus, SQS, Pub/Sub, Kafka, HTTP or A2A. The recipient's SDK accepts only deliveries carrying a valid bus signature.
+
+| Threat | Control |
+|---|---|
+| Agent impersonation | the sender's signature is checked against its registered public key |
+| Replay, stale messages | nonce and message id recorded atomically; freshness window |
+| Unauthorized delegation | Cedar action `delegate` (principal = sender, resource = recipient agent with roles; context: `task`, `depth`, `root`) |
+| Circular delegation, runaway fan-out | the bus computes the chain from the stored parent (never trusts the sender); loop check, depth limit, per-run limit |
+| Results that act as instructions | a `result` can only answer a delegation addressed to its sender, once; payloads are delivered as untrusted data and scanned for injection |
+| Data leaking down a chain | tenant isolation; recipient clearance ≥ message classification; classification cannot be lowered along the chain |
+| Malformed payloads | JSON Schema per task type, for both input and result |
+| Lost lineage | every delivery carries the full provenance chain (agent, message id, payload hash), signed by the bus |
+
+```python
+client = AgentClient("orchestrator", private_key, bus_public_key)
+delivery = guardrails.bus.relay(client.delegate("support-agent", task="summarize_ticket",
+                                                payload={"ticket_id": "T-88"}, run_id=run))
+msg = support_client.receive(delivery.delivered)          # verifies the bus countersignature
+support_client.reply(msg, payload={"summary": "..."})
+```
+
+Generate agent keys with `agentguard keys generate --principal <id> --out <file>`. The public key goes in `principals.<id>.public_key`. The private key stays in that agent's secret store. The bus's own key comes from `AGENTGUARD_BUS_SIGNING_KEY`.
+
 ## Human approval with verified identity
 
 Approvals are only accepted from an approver whose identity was verified:
@@ -220,9 +247,8 @@ The core (control plane, gateway, ledger) is cloud-neutral Python. Provider serv
 
 ## Roadmap
 
-1. **Message bus for agent-to-agent traffic (PEP3).** Signed messages, schema checks, delegation authorization, circular-delegation detection.
-2. **Data gateway (PEP5).** Row/field filtering, memory and RAG write protection.
-3. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
-4. **More approval channels.** Teams, plus a web approval page with sign-in.
-5. **Observability.** OpenTelemetry export, anomaly alerts.
-6. **Evaluation pipeline.** Red-team and regression suites as a release gate.
+1. **Data gateway (PEP5).** Row/field filtering, memory and RAG write protection.
+2. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
+3. **More approval channels.** Teams, plus a web approval page with sign-in.
+4. **Observability.** OpenTelemetry export, anomaly alerts.
+5. **Evaluation pipeline.** Red-team and regression suites as a release gate.

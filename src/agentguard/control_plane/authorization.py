@@ -73,6 +73,38 @@ class CedarAuthorizer:
         entities += [{"uid": _uid("ToolGroup", g), "attrs": {}, "parents": []} for g in tool.groups]
         return entities
 
+    ACTION_DELEGATE = "delegate"
+
+    def _agent_entity(self, p: Principal) -> list[dict[str, Any]]:
+        attrs: dict[str, Any] = {"clearance": int(p.clearance)}
+        if p.tenant is not None:
+            attrs["tenant"] = p.tenant
+        return [{"uid": _uid(self._principal_type(p), p.id), "attrs": attrs,
+                 "parents": [_uid("Role", r) for r in p.roles]}] + \
+               [{"uid": _uid("Role", r), "attrs": {}, "parents": []} for r in p.roles]
+
+    def authorize_delegation(self, sender: Principal, recipient: Principal, task: str, depth: int,
+                             root: bool) -> CheckResult:
+        """May `sender` hand `task` to `recipient`? Resource is the recipient agent (with its roles)."""
+        entities = self._agent_entity(sender)
+        if recipient.id != sender.id:
+            seen = {(e["uid"]["type"], e["uid"]["id"]) for e in entities}
+            entities += [e for e in self._agent_entity(recipient) if (e["uid"]["type"], e["uid"]["id"]) not in seen]
+        request = {
+            "principal": _ref(self._principal_type(sender), sender.id),
+            "action": _ref("Action", self.ACTION_DELEGATE),
+            "resource": _ref(self._principal_type(recipient), recipient.id),
+            "context": {"task": task, "depth": int(depth), "root": bool(root)},
+        }
+        result = cedarpy.is_authorized(request, self._policy_text, entities)
+        errors = list(result.diagnostics.errors)
+        matched = [self._policy_names.get(r, r) for r in result.diagnostics.reasons]
+        if errors:
+            return CheckResult.failed("policy_evaluation_error", errors=errors, policies=matched)
+        if result.decision == cedarpy.Decision.Allow:
+            return CheckResult.passed(policies=matched)
+        return CheckResult.failed("delegation_not_authorized", policies=matched)
+
     def authorize(self, principal: Principal, tool_name: str, risk_tier: RiskTier) -> CheckResult:
         if tool_name not in self._tools:
             return CheckResult.failed("not_authorized", detail="tool not registered")
