@@ -1,0 +1,8 @@
+- op: replace
+  path: /spec/template/spec/volumes/1
+  value:
+    name: secrets
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes: {secretProviderClass: agentguard-secrets}

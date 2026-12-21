@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - secretproviderclass.yaml
+patches:
+  - path: csi-volume.yaml
+    target: {kind: Deployment, name: guard-server}
+  - path: serviceaccount.yaml
+  - path: pod-label.yaml
+    target: {kind: Deployment, name: guard-server}

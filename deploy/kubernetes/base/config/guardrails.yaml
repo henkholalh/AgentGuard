@@ -1,0 +1,37 @@
+# Production-shaped configuration. Same file on EKS, AKS and GKE: secrets are files mounted
+# by the platform (Kubernetes Secret or CSI Secrets Store driver), state and audit live in
+# PostgreSQL, and audit copies go to stdout for the cloud's own log pipeline.
+policy_version: "2026-12-21.1"
+cedar_policies: policies.cedar
+require_pins: false          # set true and mount agentguard.lock.json once your MCP servers are pinned
+
+secrets:
+  provider: file
+  directory: /var/run/secrets/agentguard
+state:
+  backend: postgres
+  dsn_secret: AGENTGUARD_STATE_DSN
+audit:
+  backend: database          # one hash chain for all replicas
+  sinks:
+    - type: stdout
+
+principals:
+  support-agent:
+    roles: [support]
+    tenant: acme
+    clearance: confidential
+
+tools:
+  create_ticket:
+    groups: [support]
+    risk_tier: 0
+    input_schema:
+      type: object
+      required: [title]
+      properties: {title: {type: string, maxLength: 200}}
+
+ingress:
+  on_injection: block
+egress:
+  pii: mask

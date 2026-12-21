@@ -19,7 +19,6 @@ localhost by default.
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from collections.abc import Callable
@@ -206,16 +205,15 @@ class ApprovalAPI:
 
 
 def build_approval_api(cfg: GuardrailConfig) -> ApprovalAPI:
-    from .gateway.result_guard import mask_pii
-    from .state import StateStore
+    from .cloud.runtime import open_runtime
 
-    mask = (lambda s: mask_pii(s)[0]) if cfg.mask_pii_in_audit else None
-    ledger = AuditLedger(cfg.resolve(cfg.audit_path), mask=mask)
-    approvals = ApprovalService(StateStore(cfg.state_location()), cfg.approvals, ledger=ledger)
+    rt = open_runtime(cfg)
+    ledger = rt.ledger
+    approvals = ApprovalService(rt.store, cfg.approvals, ledger=ledger)
     oidc = OIDCVerifier(cfg.approvals.oidc, cfg.approvals.approvers) if cfg.approvals.oidc else None
     secret = None
     if cfg.approvals.slack:
-        value = os.environ.get(cfg.approvals.slack.signing_secret_env)
+        value = rt.secret(cfg.approvals.slack.signing_secret_env)
         secret = value.encode("utf-8") if value else None
     if oidc is None and secret is None:
         raise SystemExit("approval server needs approvals.oidc and/or approvals.slack (with its signing secret)")

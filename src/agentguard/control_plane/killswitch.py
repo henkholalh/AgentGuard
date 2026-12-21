@@ -26,7 +26,8 @@ class KillSwitch:
         if scope not in SCOPES:
             raise ValueError(f"scope must be one of {SCOPES}")
         self._store.execute(
-            "INSERT OR REPLACE INTO kill_switch(scope, target, engaged_at, reason) VALUES (?,?,?,?)",
+            "INSERT INTO kill_switch(scope, target, engaged_at, reason) VALUES (?,?,?,?) ON CONFLICT(scope, target)"
+            " DO UPDATE SET engaged_at=excluded.engaged_at, reason=excluded.reason",
             (scope, "*" if scope == "global" else target, self._clock(), reason),
         )
 
@@ -79,5 +80,6 @@ class CircuitBreaker:
             opened_until = self._clock() + self._cooldown if failures >= self._threshold else 0.0
             if opened_until:
                 failures = 0  # half-open after cooldown: next failure streak starts fresh
-            conn.execute("INSERT OR REPLACE INTO breakers(tool, failures, opened_until) VALUES (?,?,?)",
+            conn.execute("INSERT INTO breakers(tool, failures, opened_until) VALUES (?,?,?) ON CONFLICT(tool)"
+                         " DO UPDATE SET failures=excluded.failures, opened_until=excluded.opened_until",
                          (tool, failures, opened_until))

@@ -1,0 +1,19 @@
+# Only pods labelled agentguard-client=true may call the guard. Egress: DNS, PostgreSQL and
+# HTTPS (secret manager / logging APIs / IdP JWKS). Tighten the CIDRs for your network.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: guard-server
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: guard-server}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels: {agentguard-client: "true"}
+      ports: [{port: 8790}]
+  egress:
+    - ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - ports: [{port: 5432}, {port: 443}]

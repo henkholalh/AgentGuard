@@ -9,3 +9,5 @@ state.db*
 audit.jsonl
 *.lock.json.bak
 .env
+secrets/
+deploy/secrets/

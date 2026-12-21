@@ -409,6 +409,86 @@ class BusConfig(_Strict):
         return v
 
 
+class AwsOptions(_Strict):
+    region: str | None = None
+
+
+class AzureOptions(_Strict):
+    vault_url: str | None = None  # https://<vault>.vault.azure.net
+
+
+class GcpOptions(_Strict):
+    project: str | None = None
+
+
+class SecretsConfig(_Strict):
+    """Where the framework reads its secrets. Secret *names* are the existing *_env settings
+    (e.g. AGENTGUARD_CREDENTIAL_SECRET); each provider maps them to its own naming rules."""
+
+    provider: Literal["env", "file", "aws", "azure", "gcp"] = "env"
+    directory: str = "/var/run/secrets/agentguard"   # file provider: one file per secret (k8s / CSI mount)
+    prefix: str = ""                                   # e.g. "prod/agentguard/" in the secret manager
+    required: bool | None = None                       # None: True for cloud providers, False for env
+    fallback_to_env: bool = False
+    cache_seconds: int = Field(default=300, ge=0)
+    aws: AwsOptions = Field(default_factory=AwsOptions)
+    azure: AzureOptions = Field(default_factory=AzureOptions)
+    gcp: GcpOptions = Field(default_factory=GcpOptions)
+
+    @model_validator(mode="after")
+    def _opts(self) -> SecretsConfig:
+        if self.provider == "azure" and not self.azure.vault_url:
+            raise ValueError("secrets.azure.vault_url is required for the azure provider")
+        if self.provider == "gcp" and not self.gcp.project:
+            raise ValueError("secrets.gcp.project is required for the gcp provider")
+        if self.provider == "azure" and not self.azure.vault_url.startswith("https://"):
+            raise ValueError("secrets.azure.vault_url must be https")
+        return self
+
+    @property
+    def is_required(self) -> bool:
+        return self.required if self.required is not None else self.provider != "env"
+
+
+class StateConfig(_Strict):
+    backend: Literal["sqlite", "postgres"] = "sqlite"
+    dsn_secret: str = "AGENTGUARD_STATE_DSN"  # postgres DSN, read through the secret provider
+    connect_timeout_seconds: int = Field(default=10, gt=0)
+
+
+class AuditSinkConfig(_Strict):
+    type: Literal["stdout", "aws_cloudwatch", "azure_monitor", "gcp_logging"]
+    # aws_cloudwatch
+    log_group: str | None = None
+    log_stream: str | None = None
+    region: str | None = None
+    # azure_monitor (Logs Ingestion API)
+    endpoint: str | None = None
+    rule_id: str | None = None
+    stream_name: str | None = None
+    # gcp_logging
+    log_name: str | None = None
+    project: str | None = None
+    # batching (cloud sinks)
+    batch_size: int = Field(default=50, ge=1, le=1000)
+    flush_seconds: float = Field(default=2.0, gt=0)
+    max_queue: int = Field(default=10_000, ge=100)
+
+    @model_validator(mode="after")
+    def _required(self) -> AuditSinkConfig:
+        need = {"aws_cloudwatch": ("log_group", "log_stream"), "azure_monitor": ("endpoint", "rule_id", "stream_name"),
+                "gcp_logging": ("log_name",)}.get(self.type, ())
+        missing = [n for n in need if not getattr(self, n)]
+        if missing:
+            raise ValueError(f"audit sink {self.type} needs: {', '.join(missing)}")
+        return self
+
+
+class AuditConfig(_Strict):
+    backend: Literal["file", "database"] = "file"  # database: one hash chain shared by all replicas
+    sinks: list[AuditSinkConfig] = Field(default_factory=list)
+
+
 class GuardrailConfig(_Strict):
     policy_version: str
     cedar_policies: str | None = None
@@ -431,6 +511,9 @@ class GuardrailConfig(_Strict):
     egress: EgressConfig = Field(default_factory=EgressConfig)
     bus: BusConfig = Field(default_factory=BusConfig)
     data: DataConfig = Field(default_factory=DataConfig)
+    secrets: SecretsConfig = Field(default_factory=SecretsConfig)
+    state: StateConfig = Field(default_factory=StateConfig)
+    audit: AuditConfig = Field(default_factory=AuditConfig)
 
     base_dir: Path = Field(default=Path("."), exclude=True)
 

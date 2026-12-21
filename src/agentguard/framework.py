@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import secrets
 import sys
 from dataclasses import dataclass
@@ -25,8 +24,10 @@ from .bus.message_bus import MessageBus
 from .control_plane.rate_limits import RateLimiter
 from .gateway.egress import EgressGuard
 from .gateway.ingress import IngressGuard
-from .gateway.result_guard import Classifier, ResultGuard, mask_pii
+from .gateway.result_guard import Classifier, ResultGuard
 from .gateway.tool_gateway import ToolGateway
+from .cloud.runtime import Runtime, open_runtime
+from .cloud.secrets import SecretError
 from .state import StateStore
 
 
@@ -51,6 +52,12 @@ class Guardrails:
     egress: EgressGuard
     bus: MessageBus
     data: DataGateway
+    runtime: Runtime | None = None
+
+    def close(self) -> None:
+        """Flush audit sinks and close state connections."""
+        if self.runtime is not None:
+            self.runtime.close()
 
     @classmethod
     def from_config(
@@ -64,11 +71,19 @@ class Guardrails:
         output_classifiers: list[Classifier] | None = None,
         bus_signing_key: str | None = None,
         data_secret: bytes | None = None,
+        runtime: Runtime | None = None,
     ) -> Guardrails:
         cfg = config if isinstance(config, GuardrailConfig) else GuardrailConfig.load(config)
-        store = StateStore(cfg.state_location())
-        mask = (lambda s: mask_pii(s)[0]) if cfg.mask_pii_in_audit else None
-        ledger = AuditLedger(cfg.resolve(cfg.audit_path), mask=mask)
+        runtime = runtime or open_runtime(cfg)
+        store, ledger = runtime.store, runtime.ledger
+
+        def secret(name: str, what: str, warn_if_missing: bool = True) -> str | None:
+            value = runtime.secret(name)
+            if value is None and runtime.secrets.required:
+                raise SecretError(f"{what}: secret {name} not found in the {runtime.secrets.name} provider")
+            if value is None and warn_if_missing:
+                print(f"agentguard: {name} not set; using an ephemeral {what}", file=sys.stderr)
+            return value
         registry = ToolRegistry(cfg.tools, load_pins(cfg.resolve(cfg.lock_path)), cfg.require_pins,
                                 cfg.budgets.max_argument_bytes)
         authorizer = CedarAuthorizer(cfg.policy_text(), cfg.tools)
@@ -78,7 +93,7 @@ class Guardrails:
         approvals = ApprovalService(store, cfg.approvals, channels=list(approval_channels or []), ledger=ledger)
         slack = cfg.approvals.slack
         if approval_channels is None and slack is not None and slack.channel:
-            token = os.environ.get(slack.bot_token_env)
+            token = runtime.secret(slack.bot_token_env)
             if token:
                 from .identity.slack import SlackApprovalChannel
 
@@ -87,40 +102,27 @@ class Guardrails:
                 print(f"agentguard: {slack.bot_token_env} not set; approval requests will not be posted to Slack",
                       file=sys.stderr)
         if credential_secret is None:
-            env = os.environ.get(cfg.credential_secret_env)
-            if env:
-                credential_secret = env.encode("utf-8")
-            else:
-                credential_secret = secrets.token_bytes(32)
-                print(f"agentguard: {cfg.credential_secret_env} not set; using an ephemeral credential secret",
-                      file=sys.stderr)
+            value = secret(cfg.credential_secret_env, "credential secret")
+            credential_secret = value.encode("utf-8") if value else secrets.token_bytes(32)
         broker = CredentialBroker(credential_secret, store, cfg.credential_ttl_seconds)
         killswitch = KillSwitch(store)
         breaker = CircuitBreaker(store, cfg.circuit_breaker.failure_threshold, cfg.circuit_breaker.cooldown_seconds)
         guard = ResultGuard(cfg.result_guard, classifiers)
         pdp = PolicyDecisionPoint(cfg, registry, authorizer, access, limits, budgets, killswitch, breaker, approvals)
         if data_secret is None:
-            env = os.environ.get(cfg.data.signing_secret_env)
-            if env:
-                data_secret = env.encode("utf-8")
-            else:
-                data_secret = secrets.token_bytes(32)
-                if cfg.data.memory_stores:
-                    print(f"agentguard: {cfg.data.signing_secret_env} not set; using an ephemeral data secret "
-                          "(stored memory signatures will not verify after a restart)", file=sys.stderr)
+            value = secret(cfg.data.signing_secret_env, "data signing secret (stored memory signatures will not "
+                           "verify after a restart)", warn_if_missing=bool(cfg.data.memory_stores))
+            data_secret = value.encode("utf-8") if value else secrets.token_bytes(32)
         data = DataGateway(cfg.data, authorizer, approvals, killswitch, ledger, data_secret)
         gateway = ToolGateway(cfg, pdp, registry, authorizer, limits, budgets, approvals, broker, breaker, guard,
                               ledger, data)
         ingress = IngressGuard(cfg.ingress, RateLimiter(store), killswitch, ledger, input_classifiers)
         egress = EgressGuard(cfg.egress, approvals, killswitch, ledger, output_classifiers)
         if bus_signing_key is None:
-            bus_signing_key = os.environ.get(cfg.bus.signing_key_env)
-            if not bus_signing_key:
-                bus_signing_key = generate_keypair()[0]
-                if any(p.public_key for p in cfg.principals.values()):
-                    print(f"agentguard: {cfg.bus.signing_key_env} not set; using an ephemeral bus key "
-                          "(agents cannot verify deliveries across restarts)", file=sys.stderr)
+            bus_signing_key = secret(cfg.bus.signing_key_env, "bus key (agents cannot verify deliveries across "
+                                     "restarts)", warn_if_missing=any(p.public_key for p in cfg.principals.values()))
+            bus_signing_key = bus_signing_key or generate_keypair()[0]
         bus = MessageBus(cfg, store, authorizer, killswitch, ledger, bus_signing_key)
         ledger.append("framework.started", policy_version=cfg.policy_version, tools=sorted(cfg.tools))
         return cls(cfg, store, ledger, registry, authorizer, access, limits, budgets, approvals, broker, killswitch,
-                   breaker, guard, pdp, gateway, ingress, egress, bus, data)
+                   breaker, guard, pdp, gateway, ingress, egress, bus, data, runtime)

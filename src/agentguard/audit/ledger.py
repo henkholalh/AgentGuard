@@ -5,9 +5,16 @@ editing, deleting or reordering any line breaks the chain and `verify` reports
 the first bad sequence number. Secrets are redacted and (optionally) PII masked
 before anything is written.
 
-Several processes (gateways, the approval server, the CLI) may append to the
-same file: each append takes an exclusive file lock and continues the chain
-from the last line actually on disk.
+Two storage backends:
+* file: several processes on one host (gateways, the approval server, the CLI)
+  append to the same file; each append takes an exclusive file lock and
+  continues the chain from the last line actually on disk.
+* database: the `audit_log` table of the state store (SQLite or PostgreSQL).
+  Appends are serialized by the store's audit lock, so every replica on every
+  node extends one chain.
+
+Sinks (stdout, CloudWatch, Azure Monitor, Cloud Logging) receive copies for
+SIEM and alerting; the ledger itself stays the authoritative record.
 """
 
 from __future__ import annotations
@@ -84,7 +91,11 @@ class AuditLedger:
         mask: Callable[[str], str] | None = None,
         clock: Callable[[], float] = time.time,
         sinks: list[Callable[[dict[str, Any]], None]] | None = None,
+        store: Any = None,
     ) -> None:
+        if path and store is not None:
+            raise ValueError("choose a file path or a database store for the audit ledger, not both")
+        self.store = store
         self.path = Path(path) if path else None
         self._mask = mask
         self._clock = clock
@@ -101,7 +112,13 @@ class AuditLedger:
 
     def append(self, event: str, **data: Any) -> dict[str, Any]:
         with self._lock:
-            if self.path is None:
+            if self.store is not None:
+                with self.store.transaction(lock="audit") as conn:
+                    row = conn.execute("SELECT entry FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+                    seq, prev = (0, GENESIS) if row is None else (json.loads(row[0])["seq"], json.loads(row[0])["hash"])
+                    entry = self._build(event, data, seq + 1, prev)
+                    conn.execute("INSERT INTO audit_log(seq, entry) VALUES (?, ?)", (entry["seq"], canonical_json(entry)))
+            elif self.path is None:
                 entry = self._build(event, data, self._seq + 1, self._prev)
                 self._seq, self._prev = entry["seq"], entry["hash"]
                 self._memory.append(entry)
@@ -118,7 +135,7 @@ class AuditLedger:
                         os.fsync(fh.fileno())
                     finally:
                         _unlock(fh)
-        for sink in self._sinks:  # e.g. OpenTelemetry, CloudWatch, Azure Monitor adapters
+        for sink in self._sinks:  # stdout / CloudWatch / Azure Monitor / Cloud Logging copies
             try:
                 sink(entry)
             except Exception:  # noqa: BLE001 - observability must not break enforcement
@@ -126,6 +143,8 @@ class AuditLedger:
         return entry
 
     def entries(self) -> list[dict[str, Any]]:
+        if self.store is not None:
+            return [json.loads(r[0]) for r in self.store.query("SELECT entry FROM audit_log ORDER BY seq")]
         if self.path:
             return [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
         return list(self._memory)
@@ -141,3 +160,12 @@ class AuditLedger:
 
     def verify(self) -> tuple[bool, int | None]:
         return self.verify_entries(self.entries())
+
+    def close(self) -> None:
+        for sink in self._sinks:
+            close = getattr(sink, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass

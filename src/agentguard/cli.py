@@ -31,7 +31,6 @@ from .control_plane.killswitch import KillSwitch
 from .control_plane.tool_registry import load_pins, tool_fingerprint, write_pins
 from .identity.models import UNVERIFIED_CLI, IdentityError, VerifiedApprover
 from .identity.oidc import OIDCVerifier
-from .state import StateStore
 
 
 def _load(args: argparse.Namespace) -> GuardrailConfig:
@@ -121,12 +120,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _approvals(args: argparse.Namespace) -> tuple[GuardrailConfig, ApprovalService]:
-    from .gateway.result_guard import mask_pii
+    from .cloud.runtime import open_runtime
 
     cfg = _load(args)
-    mask = (lambda s: mask_pii(s)[0]) if cfg.mask_pii_in_audit else None
-    ledger = AuditLedger(cfg.resolve(cfg.audit_path), mask=mask)
-    return cfg, ApprovalService(StateStore(cfg.state_location()), cfg.approvals, ledger=ledger)
+    rt = open_runtime(cfg)
+    return cfg, ApprovalService(rt.store, cfg.approvals, ledger=rt.ledger)
 
 
 def _approver(cfg: GuardrailConfig, args: argparse.Namespace) -> VerifiedApprover:
@@ -187,11 +185,18 @@ def cmd_guard_server(args: argparse.Namespace) -> int:
     from .framework import Guardrails
     from .guard_server import GuardAPI
 
-    token = os.environ.get("AGENTGUARD_SERVICE_TOKEN")
+    from .cloud.runtime import open_runtime
+
+    cfg = _load(args)
+    runtime = open_runtime(cfg)
+    token = runtime.secret("AGENTGUARD_SERVICE_TOKEN")
     if not token:
-        print("set AGENTGUARD_SERVICE_TOKEN (32+ characters) for callers to authenticate", file=sys.stderr)
+        print(f"set AGENTGUARD_SERVICE_TOKEN (32+ characters) in the {runtime.secrets.name} secret provider "
+              "for callers to authenticate", file=sys.stderr)
         return 2
-    api = GuardAPI(Guardrails.from_config(args.config), token)
+    api = GuardAPI(Guardrails.from_config(cfg, runtime=runtime), token)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("warning: serve this behind TLS (reverse proxy / API gateway)", file=sys.stderr)
     uvicorn.run(api.app(), host=args.host, port=args.port, log_level="info", server_header=False)
     return 0
 
@@ -209,8 +214,11 @@ def cmd_approval_server(args: argparse.Namespace) -> int:
 
 
 def cmd_kill(args: argparse.Namespace) -> int:
+    from .cloud.runtime import open_store
+    from .cloud.secrets import open_secrets
+
     cfg = _load(args)
-    ks = KillSwitch(StateStore(cfg.state_location()))
+    ks = KillSwitch(open_store(cfg, open_secrets(cfg.secrets, cfg.base_dir)))
     if args.action == "engage":
         ks.engage(args.scope, args.target or "*", args.reason)
         print(f"kill switch engaged: {args.scope} {args.target or '*'}")
@@ -244,6 +252,14 @@ def cmd_keys(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     cfg = _load(args)
+    if cfg.audit.backend == "database":
+        from .cloud.runtime import open_store
+        from .cloud.secrets import open_secrets
+
+        ok, bad = AuditLedger(store=open_store(cfg, open_secrets(cfg.secrets, cfg.base_dir))).verify()
+        print("audit ledger intact (database)" if ok else f"AUDIT LEDGER TAMPERED: first bad entry seq={bad}",
+              file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     path = cfg.resolve(cfg.audit_path)
     if path is None or not path.exists():
         print("no audit file configured or found", file=sys.stderr)

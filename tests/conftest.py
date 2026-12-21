@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -63,8 +65,40 @@ def make_config(**overrides) -> GuardrailConfig:
         "approvals": {"approvers": ["alice", "bob"], "ttl_seconds": 600},
         "circuit_breaker": {"failure_threshold": 2, "cooldown_seconds": 60},
     }
+    if PG_MODE:
+        data["state"] = {"backend": "postgres"}
+        data["audit"] = {"backend": "database"}
     data.update(overrides)
     return GuardrailConfig.model_validate(data)
+
+
+# AGENTGUARD_TEST_BACKEND=postgres runs the whole suite on PostgreSQL state + database audit chain
+PG_MODE = os.environ.get("AGENTGUARD_TEST_BACKEND") == "postgres"
+
+
+@pytest.fixture(scope="session")
+def _pg_session(tmp_path_factory):
+    import pgserver
+
+    srv = pgserver.get_server(str(tmp_path_factory.mktemp("pgsuite")), cleanup_mode="stop")
+    yield srv
+    srv.cleanup()
+
+
+@pytest.fixture(autouse=True)
+def _pg_database(request, monkeypatch):
+    if not PG_MODE or "pg_dsn" in request.fixturenames:
+        yield
+        return
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    srv = request.getfixturevalue("_pg_session")
+    name = "s_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(srv.get_uri(), autocommit=True) as conn:
+        conn.execute(f"CREATE DATABASE {name}")
+    monkeypatch.setenv("AGENTGUARD_STATE_DSN", make_conninfo(srv.get_uri(), dbname=name))
+    yield
 
 
 SECRET = b"x" * 32

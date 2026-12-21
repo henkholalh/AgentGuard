@@ -25,7 +25,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 **Milestone 2: approval channel with verified identity.** Working and tested.
 **Milestone 3: ingress (PEP1) and egress (PEP6) guards.** Working and tested.
 **Milestone 4: agent-to-agent message bus (PEP3).** Working and tested.
-**Milestone 5: data gateway (PEP5).** Working and tested (175 tests in total).
+**Milestone 5: data gateway (PEP5).** Working and tested.
+**Milestone 6: cloud adapters.** Secret providers, PostgreSQL state and a shared audit chain, cloud log sinks, deployment templates (195 tests, passing on both SQLite and PostgreSQL).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -76,7 +77,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 175 tests
+pytest                          # 195 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -255,27 +256,44 @@ agentguard provides technical controls that *support* these frameworks. On its o
 
 ## Portability
 
-The core (control plane, gateway, ledger) is cloud-neutral Python. Provider services attach through adapters:
+The enforcement core has no cloud dependency. Everything provider-specific sits behind three small interfaces, chosen in configuration. Cloud SDKs are optional extras: `pip install 'agentguard[aws]'`, `[azure]`, `[gcp]` or `[postgres]`.
 
-| Interface | AWS | Azure | GCP | Self-hosted |
-|---|---|---|---|---|
-| state store | DynamoDB | Cosmos DB | Firestore | SQLite / Postgres |
-| credential exchange | STS | Managed Identity | Workload Identity | Vault |
-| content-safety classifier | Bedrock Guardrails | AI Content Safety | Model Armor | local model |
-| approval channel | Step Functions / Slack | Logic Apps / Teams | Workflows | CLI / web |
-| audit sink | S3 Object Lock / CloudWatch | immutable Blob / Monitor | Cloud Logging | JSONL + hash chain |
+| Interface | Local | AWS | Azure | GCP | Status |
+|---|---|---|---|---|---|
+| secrets (`secrets.provider`) | env, files | Secrets Manager | Key Vault | Secret Manager | built |
+| secrets on Kubernetes | Secret volume | CSI driver + IRSA | CSI driver + workload identity | CSI driver + Workload Identity | templates |
+| shared state (`state.backend`) | SQLite | RDS / Aurora PostgreSQL | Azure Database for PostgreSQL | Cloud SQL for PostgreSQL | built |
+| audit chain (`audit.backend`) | JSONL file | database table | database table | database table | built |
+| audit copies (`audit.sinks`) | stdout | stdout → CloudWatch, or direct CloudWatch Logs | stdout → Container Insights, or Logs Ingestion API | stdout → Cloud Logging, or direct | built |
+| content-safety classifier | patterns | Bedrock Guardrails | AI Content Safety | Model Armor | planned |
+| per-call cloud credentials | HMAC tokens | STS | Managed Identity | service account impersonation | planned |
 
-## Known limits of milestone 1
+**Why PostgreSQL rather than DynamoDB, Cosmos DB or Firestore.** Every cloud runs managed PostgreSQL, so one implementation with real transactions runs everywhere. `transaction()` takes a transaction-scoped advisory lock. Approvals, transaction limits, nonces, bus messages and the audit chain therefore stay atomic across any number of replicas. The whole test suite runs on both backends (`AGENTGUARD_TEST_BACKEND=postgres pytest`).
+
+```yaml
+secrets:  {provider: aws, prefix: "prod/agentguard/", aws: {region: eu-west-1}}   # or azure / gcp / file
+state:    {backend: postgres, dsn_secret: AGENTGUARD_STATE_DSN}
+audit:    {backend: database, sinks: [{type: stdout}]}
+```
+
+**Failure behaviour.** With a cloud provider, secrets are required: a missing secret stops startup instead of falling back to an ephemeral one. A provider error (for example, permission denied) is never treated as "not found". Audit sinks batch on a background thread and can never delay or fail an enforcement decision. If a sink falls behind, it drops its oldest copies and counts them, and the authoritative ledger stays complete.
+
+Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a local multi-replica rehearsal, Kubernetes manifests (restricted pod security, network policy, PodDisruptionBudget), overlays for EKS, AKS and GKE, and least-privilege IAM.
+
+## Known limits
 
 - **Microsoft Teams approvals are not built yet.** Use the REST API (OIDC) or Slack.
 - **The approval server serves plain HTTP.** Put it behind TLS (a reverse proxy, API Management or API Gateway).
 - **Run budgets, and PEP5 per-run row and write counters, are held in memory, per process.** Transaction limits, approvals, nonces and the kill switch are durable.
 - **The result guard's injection patterns are a baseline.** For stronger detection, add a model classifier through `ResultGuard(classifiers=[...])`.
-- **SQLite state suits a single host.** Use a networked store for multi-instance gateways.
+- **SQLite state suits a single host.** Use `state.backend: postgres` for multiple replicas.
+- **The cloud SDK adapters were tested against emulators, not live clouds.** AWS Secrets Manager and CloudWatch Logs run against moto; the Azure and GCP adapters run against stand-in clients that copy the SDK interfaces. PostgreSQL is tested against a real server. Rehearse in a non-production account before go-live.
+- **The Kubernetes overlays are templates.** They parse, but they were not rendered with kustomize or applied to a cluster here. Fill in the placeholders (ACCOUNT_ID, KEY_VAULT_NAME, PROJECT_ID, …).
 
 ## Roadmap
 
-1. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
-2. **More approval channels.** Teams, plus a web approval page with sign-in.
-3. **Observability.** OpenTelemetry export, anomaly alerts.
-4. **Evaluation pipeline.** Red-team and regression suites as a release gate.
+1. **More approval channels.** Teams, plus a web approval page with sign-in.
+2. **Observability.** OpenTelemetry export, anomaly alerts.
+3. **Evaluation pipeline.** Red-team and regression suites as a release gate.
+4. **Cloud classifier and credential adapters.** Bedrock Guardrails, AI Content Safety, Model Armor; STS / Managed Identity per-call credentials.
+5. **Remote MCP gateway.** Streamable HTTP with per-agent authentication, so the Tool/MCP gateway can run as a shared service.
