@@ -24,7 +24,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 **Milestone 1: control plane and Tool/MCP gateway (PEP4).** Working and tested.
 **Milestone 2: approval channel with verified identity.** Working and tested.
 **Milestone 3: ingress (PEP1) and egress (PEP6) guards.** Working and tested.
-**Milestone 4: agent-to-agent message bus (PEP3).** Working and tested (155 tests in total).
+**Milestone 4: agent-to-agent message bus (PEP3).** Working and tested.
+**Milestone 5: data gateway (PEP5).** Working and tested (175 tests in total).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -40,7 +41,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 | Ingress guard (PEP1) | `gateway/ingress.py` | rate limits, size limits, injection, deny patterns, secrets, PII masking |
 | Egress guard (PEP6) | `gateway/egress.py` | leaks, JSON Schema, citation check, grounding score, human review |
 | Message bus (PEP3) | `bus/message_bus.py`, `bus/agent.py` | Ed25519-signed envelopes, Cedar `delegate`, bus-computed chains, loop/depth/run limits, tenancy, classification lineage, countersigned delivery with provenance |
-| Guard sidecar | `guard_server.py` | PEP1 + PEP3 + PEP6 over HTTP for agents in any language |
+| Data gateway (PEP5) | `data/gateway.py` | row filtering (tenant, row classification), field filtering (drop / mask / keyed pseudonym), row budgets, memory/RAG write protection with signed provenance, verified retrieval, retention |
+| Guard sidecar | `guard_server.py` | PEP1 + PEP3 + PEP5 + PEP6 over HTTP for agents in any language |
 | Credential broker | `control_plane/credentials.py` | single-use HMAC tokens bound to the exact call |
 | Kill switch, circuit breaker | `control_plane/killswitch.py` | operator stop (global / principal / tool), auto-open on failures |
 | Tool/MCP gateway (PEP4) | `gateway/tool_gateway.py`, `gateway/mcp_proxy.py` | the enforcement pipeline + MCP proxy |
@@ -74,7 +76,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 155 tests
+pytest                          # 175 tests
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -178,6 +180,32 @@ support_client.reply(msg, payload={"summary": "..."})
 
 Generate agent keys with `agentguard keys generate --principal <id> --out <file>`. The public key goes in `principals.<id>.public_key`. The private key stays in that agent's secret store. The bus's own key comes from `AGENTGUARD_BUS_SIGNING_KEY`.
 
+## Data gateway (PEP5)
+
+**Read path.** Bind a tool to a dataset (`tools.<name>.dataset`, `records_path`). The Tool/MCP gateway then filters every result before the agent sees it:
+- rows from other tenants, rows above the reader's clearance, and rows with an unknown classification label are dropped
+- fields above the reader's clearance are dropped, masked, or replaced by a keyed pseudonym (stable, so joins still work)
+- fields not declared in the dataset are dropped by default
+- free-text PII is masked
+- per-read and per-run row limits stop bulk extraction
+
+For MCP results, the text copy is rebuilt from the filtered structured data, so the unfiltered text can't leak. A data tool whose records can't be located is withheld (fail closed).
+
+**Write path: memory and RAG poisoning.** Before anything enters long-term memory, call `guardrails.data.check_write(...)`:
+
+| Threat | Control |
+|---|---|
+| Any agent writing anywhere | Cedar `write_memory` on `MemoryStore::"<name>"` |
+| Web pages or tool output becoming "knowledge" | provenance required; `allowed_sources` patterns (`user:*`, `tool:create_ticket`, …) |
+| Planted instructions | injection text and hidden Unicode blocked, or sent to verified human review (single-use approval) |
+| Secrets and PII in memory | secrets blocked; PII masked, blocked or allowed per store |
+| Confidential data in a lower store | document classification must not exceed the store's or the writer's |
+| Flooding memory | per-run write limit, size limit |
+
+Accepted documents come back with **HMAC-signed metadata** (writer, tenant, source, classification, document hash, provenance). Store it with the vectors. On the way back, `guardrails.data.retrieve(...)` checks Cedar `read_memory`, then drops chunks that are unsigned or tampered, belong to another store or tenant, or sit above the reader's clearance. **Text inserted straight into the vector database, around the gateway, never reaches an agent.**
+
+`retention_due()` lists records past their retention; `record_deletion()` puts the deletion on the audit trail. Encryption at rest and in transit belongs to the platform (KMS, TLS) and the cloud adapters.
+
 ## Human approval with verified identity
 
 Approvals are only accepted from an approver whose identity was verified:
@@ -241,14 +269,13 @@ The core (control plane, gateway, ledger) is cloud-neutral Python. Provider serv
 
 - **Microsoft Teams approvals are not built yet.** Use the REST API (OIDC) or Slack.
 - **The approval server serves plain HTTP.** Put it behind TLS (a reverse proxy, API Management or API Gateway).
-- **Run budgets are held in memory, per gateway process.** Transaction limits, approvals, nonces and the kill switch are durable.
+- **Run budgets, and PEP5 per-run row and write counters, are held in memory, per process.** Transaction limits, approvals, nonces and the kill switch are durable.
 - **The result guard's injection patterns are a baseline.** For stronger detection, add a model classifier through `ResultGuard(classifiers=[...])`.
 - **SQLite state suits a single host.** Use a networked store for multi-instance gateways.
 
 ## Roadmap
 
-1. **Data gateway (PEP5).** Row/field filtering, memory and RAG write protection.
-2. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
-3. **More approval channels.** Teams, plus a web approval page with sign-in.
-4. **Observability.** OpenTelemetry export, anomaly alerts.
-5. **Evaluation pipeline.** Red-team and regression suites as a release gate.
+1. **Cloud adapters.** AWS, Azure, GCP, as in the table above.
+2. **More approval channels.** Teams, plus a web approval page with sign-in.
+3. **Observability.** OpenTelemetry export, anomaly alerts.
+4. **Evaluation pipeline.** Red-team and regression suites as a release gate.

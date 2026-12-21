@@ -20,6 +20,7 @@ from .control_plane.pdp import PolicyDecisionPoint
 from .control_plane.tool_registry import ToolRegistry, load_pins
 from .control_plane.transaction_limits import TransactionLimitService
 from .bus.keys import generate_keypair
+from .data.gateway import DataGateway
 from .bus.message_bus import MessageBus
 from .control_plane.rate_limits import RateLimiter
 from .gateway.egress import EgressGuard
@@ -49,6 +50,7 @@ class Guardrails:
     ingress: IngressGuard
     egress: EgressGuard
     bus: MessageBus
+    data: DataGateway
 
     @classmethod
     def from_config(
@@ -61,6 +63,7 @@ class Guardrails:
         input_classifiers: list[Classifier] | None = None,
         output_classifiers: list[Classifier] | None = None,
         bus_signing_key: str | None = None,
+        data_secret: bytes | None = None,
     ) -> Guardrails:
         cfg = config if isinstance(config, GuardrailConfig) else GuardrailConfig.load(config)
         store = StateStore(cfg.state_location())
@@ -96,8 +99,18 @@ class Guardrails:
         breaker = CircuitBreaker(store, cfg.circuit_breaker.failure_threshold, cfg.circuit_breaker.cooldown_seconds)
         guard = ResultGuard(cfg.result_guard, classifiers)
         pdp = PolicyDecisionPoint(cfg, registry, authorizer, access, limits, budgets, killswitch, breaker, approvals)
+        if data_secret is None:
+            env = os.environ.get(cfg.data.signing_secret_env)
+            if env:
+                data_secret = env.encode("utf-8")
+            else:
+                data_secret = secrets.token_bytes(32)
+                if cfg.data.memory_stores:
+                    print(f"agentguard: {cfg.data.signing_secret_env} not set; using an ephemeral data secret "
+                          "(stored memory signatures will not verify after a restart)", file=sys.stderr)
+        data = DataGateway(cfg.data, authorizer, approvals, killswitch, ledger, data_secret)
         gateway = ToolGateway(cfg, pdp, registry, authorizer, limits, budgets, approvals, broker, breaker, guard,
-                              ledger)
+                              ledger, data)
         ingress = IngressGuard(cfg.ingress, RateLimiter(store), killswitch, ledger, input_classifiers)
         egress = EgressGuard(cfg.egress, approvals, killswitch, ledger, output_classifiers)
         if bus_signing_key is None:
@@ -110,4 +123,4 @@ class Guardrails:
         bus = MessageBus(cfg, store, authorizer, killswitch, ledger, bus_signing_key)
         ledger.append("framework.started", policy_version=cfg.policy_version, tools=sorted(cfg.tools))
         return cls(cfg, store, ledger, registry, authorizer, access, limits, budgets, approvals, broker, killswitch,
-                   breaker, guard, pdp, gateway, ingress, egress, bus)
+                   breaker, guard, pdp, gateway, ingress, egress, bus, data)

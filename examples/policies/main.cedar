@@ -43,3 +43,17 @@ when { !context.root && context.task == "diagnose" };
 // Nobody delegates to the finance agent through the bus.
 @id("finance-is-not-a-delegate")
 forbid (principal, action == Action::"delegate", resource in Role::"finance");
+
+// --- Memory and RAG stores (PEP5 data gateway) -------------------------------
+// Resource MemoryStore::"<name>" has attribute classification (0 public .. 3 restricted).
+
+@id("it-ops-writes-runbooks")
+permit (principal in Role::"it_ops", action == Action::"write_memory", resource == MemoryStore::"runbooks")
+unless { principal in Role::"trainee" };
+
+@id("agents-read-runbooks")
+permit (principal, action == Action::"read_memory", resource == MemoryStore::"runbooks");
+
+@id("support-uses-case-memory")
+permit (principal in Role::"support", action in [Action::"read_memory", Action::"write_memory"],
+        resource == MemoryStore::"support_cases");

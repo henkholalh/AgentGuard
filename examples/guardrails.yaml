@@ -158,3 +158,36 @@ bus:                             # PEP3: agent-to-agent messages
     diagnose:
       input:  {type: object, required: [host], properties: {host: {type: string, pattern: "^[a-z0-9-]{1,63}$"}}}
       output: {type: object}
+
+data:                            # PEP5: what agents read from systems and write into memory
+  datasets:
+    customers:
+      tenant_field: tenant
+      row_classification_field: label
+      unknown_fields: drop       # anything not declared below never reaches the agent
+      mask_pii_in_text: true
+      max_rows_per_read: 50
+      max_rows_per_run: 500
+      retention_days: 365
+      fields:
+        id:      {classification: public}
+        name:    {classification: internal}
+        label:   {classification: public}
+        notes:   {classification: internal}
+        email:   {classification: confidential, action: mask}
+        account: {classification: confidential, action: hash}   # stable pseudonym, still joinable
+        salary:  {classification: restricted}                    # dropped for everyone below restricted
+  memory_stores:
+    runbooks:
+      classification: internal
+      allowed_sources: ["user:*", "tool:create_ticket"]   # web pages can never become runbooks
+      on_injection: block
+      pii: mask
+      retention_days: 730
+    support_cases:
+      classification: confidential
+      allowed_sources: ["user:*", "agent:*"]
+      on_injection: review       # a human looks before suspicious text enters long-term memory
+      pii: allow
+      max_writes_per_run: 20
+      retention_days: 90

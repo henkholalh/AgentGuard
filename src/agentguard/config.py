@@ -120,6 +120,8 @@ class ToolConfig(_Strict):
     escalate: list[EscalationRule] = Field(default_factory=list)
     cost_usd: float = Field(default=0.0, ge=0)
     timeout_seconds: float | None = Field(default=None, gt=0)
+    dataset: str | None = None          # filter returned records through this dataset's rules (PEP5)
+    records_path: str = "records"       # where the records list sits in the structured result
 
     @field_validator("data_classification")
     @classmethod
@@ -316,6 +318,69 @@ class EgressConfig(_Strict):
         return _check_patterns(v)
 
 
+class FieldPolicy(_Strict):
+    classification: str = "internal"
+    action: Literal["drop", "mask", "hash"] = "drop"  # applied when the reader lacks clearance
+
+    @field_validator("classification")
+    @classmethod
+    def _cls(cls, v: str) -> str:
+        Classification.parse(v)
+        return v
+
+
+class DatasetConfig(_Strict):
+    """Row and field rules for records a tool returns (PEP5 read path)."""
+
+    classification: str = "internal"
+    tenant_field: str | None = None
+    row_classification_field: str | None = None
+    fields: dict[str, FieldPolicy] = Field(default_factory=dict)
+    unknown_fields: Literal["drop", "allow"] = "drop"
+    mask_pii_in_text: bool = False
+    max_rows_per_read: int = Field(default=100, ge=1)
+    max_rows_per_run: int = Field(default=1000, ge=1)
+    retention_days: int | None = Field(default=None, ge=1)
+
+    @field_validator("classification")
+    @classmethod
+    def _cls(cls, v: str) -> str:
+        Classification.parse(v)
+        return v
+
+
+class MemoryStoreConfig(_Strict):
+    """A memory or RAG store agents write to (PEP5 write path)."""
+
+    classification: str = "internal"
+    allowed_sources: list[str] = Field(default_factory=lambda: ["user:*", "agent:*", "tool:*"])
+    require_provenance: bool = True
+    on_injection: Literal["block", "review"] = "block"
+    pii: Literal["mask", "block", "allow"] = "mask"
+    max_doc_chars: int = Field(default=20_000, gt=0)
+    max_writes_per_run: int = Field(default=50, ge=1)
+    retention_days: int | None = Field(default=None, ge=1)
+    review_tier: int = Field(default=2, ge=1, le=3)
+
+    @field_validator("classification")
+    @classmethod
+    def _cls(cls, v: str) -> str:
+        Classification.parse(v)
+        return v
+
+
+class DataConfig(_Strict):
+    signing_secret_env: str = "AGENTGUARD_DATA_SIGNING_SECRET"
+    datasets: dict[str, DatasetConfig] = Field(default_factory=dict)
+    memory_stores: dict[str, MemoryStoreConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _ids(self) -> DataConfig:
+        for name in [*self.datasets, *self.memory_stores]:
+            _check_id(name, "dataset/store name")
+        return self
+
+
 class TaskConfig(_Strict):
     """A delegable task type between agents, with JSON Schemas for its input and result."""
 
@@ -365,6 +430,7 @@ class GuardrailConfig(_Strict):
     ingress: IngressConfig = Field(default_factory=IngressConfig)
     egress: EgressConfig = Field(default_factory=EgressConfig)
     bus: BusConfig = Field(default_factory=BusConfig)
+    data: DataConfig = Field(default_factory=DataConfig)
 
     base_dir: Path = Field(default=Path("."), exclude=True)
 
@@ -378,6 +444,8 @@ class GuardrailConfig(_Strict):
             _check_id(name, "tool name")
             if tool.server is not None and tool.server not in self.servers:
                 raise ValueError(f"tool {name!r} references unknown server {tool.server!r}")
+            if tool.dataset is not None and tool.dataset not in self.data.datasets:
+                raise ValueError(f"tool {name!r} references unknown dataset {tool.dataset!r}")
         for approver in self.approvals.approvers:
             if approver in self.principals:
                 raise ValueError(f"approver {approver!r} is also a principal: agents cannot approve")

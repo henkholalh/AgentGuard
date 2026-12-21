@@ -105,6 +105,25 @@ class CedarAuthorizer:
             return CheckResult.passed(policies=matched)
         return CheckResult.failed("delegation_not_authorized", policies=matched)
 
+    def authorize_store(self, principal: Principal, action: str, store: str, store_classification: int) -> CheckResult:
+        """`write_memory` / `read_memory` on MemoryStore::"<store>" (attrs: classification)."""
+        entities = self._agent_entity(principal) + [
+            {"uid": _uid("MemoryStore", store), "attrs": {"classification": int(store_classification)}, "parents": []}]
+        request = {
+            "principal": _ref(self._principal_type(principal), principal.id),
+            "action": _ref("Action", action),
+            "resource": _ref("MemoryStore", store),
+            "context": {},
+        }
+        result = cedarpy.is_authorized(request, self._policy_text, entities)
+        errors = list(result.diagnostics.errors)
+        matched = [self._policy_names.get(r, r) for r in result.diagnostics.reasons]
+        if errors:
+            return CheckResult.failed("policy_evaluation_error", errors=errors, policies=matched)
+        if result.decision == cedarpy.Decision.Allow:
+            return CheckResult.passed(policies=matched)
+        return CheckResult.failed(f"{action}_not_authorized", policies=matched)
+
     def authorize(self, principal: Principal, tool_name: str, risk_tier: RiskTier) -> CheckResult:
         if tool_name not in self._tools:
             return CheckResult.failed("not_authorized", detail="tool not registered")

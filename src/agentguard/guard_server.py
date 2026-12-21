@@ -1,10 +1,13 @@
-"""Guard sidecar: PEP1 (ingress), PEP3 (message bus) and PEP6 (egress) over HTTP for agents in any language.
+"""Guard sidecar: PEP1 (ingress), PEP3 (message bus), PEP5 (data) and PEP6 (egress) over HTTP for agents in any language.
 
   POST /v1/ingress/inspect  {"caller": "user-42", "text": "...", "run_id": "...", "channel": "user"}
   POST /v1/egress/inspect   {"principal": "support-agent", "text": "...", "run_id": "...",
                              "sources": [{"id": "kb-12", "text": "..."}], "schema": "ticket_summary"}
   POST /v1/bus/relay        a signed agent-to-agent envelope (PEP3); returns the countersigned delivery
   GET  /v1/bus/public-key   the key agents use to verify deliveries
+  POST /v1/data/filter      {"principal", "dataset", "records": [...], "run_id"}       (PEP5 read path)
+  POST /v1/memory/write     {"principal", "store", "text", "source", "classification", "run_id"}
+  POST /v1/memory/retrieve  {"principal", "store", "chunks": [{"text", "metadata"}], "run_id"}
 
 Callers authenticate with a service token (`Authorization: Bearer <token>`,
 token from AGENTGUARD_SERVICE_TOKEN). Run it as a sidecar on localhost or
@@ -108,11 +111,62 @@ class GuardAPI:
     async def bus_key(self, request: Request) -> Response:
         return JSONResponse({"public_key": self.g.bus.public_key, "algorithm": "Ed25519"})
 
+    async def _data_call(self, request: Request, need: tuple[str, ...]) -> tuple[Any, dict[str, Any]] | Response:
+        if not self._authorized(request):
+            return self._deny(request)
+        try:
+            data = await self._json(request)
+            if any(k not in data for k in need):
+                raise KeyError
+        except (ValueError, KeyError):
+            return JSONResponse({"error": f"body needs {', '.join(need)}"}, status_code=400)
+        pid = data["principal"]
+        if not isinstance(pid, str) or pid not in self.g.config.principals:
+            return JSONResponse({"error": "unknown principal"}, status_code=403)
+        return self.g.config.principal(pid), data
+
+    async def data_filter(self, request: Request) -> Response:
+        got = await self._data_call(request, ("principal", "dataset", "records"))
+        if isinstance(got, Response):
+            return got
+        principal, data = got
+        r = self.g.data.filter_records(principal, str(data["dataset"]), data["records"],
+                                       run_id=str(data.get("run_id", "")))
+        return JSONResponse({"ok": r.ok, "records": r.records, "reasons": r.reasons, "report": r.report.to_dict()},
+                            status_code=200 if r.ok or r.records else 403)
+
+    async def memory_write(self, request: Request) -> Response:
+        got = await self._data_call(request, ("principal", "store", "text"))
+        if isinstance(got, Response):
+            return got
+        principal, data = got
+        r = self.g.data.check_write(principal, str(data["store"]), data["text"], source=data.get("source"),
+                                    run_id=str(data.get("run_id", "")),
+                                    classification=str(data.get("classification", "internal")))
+        return JSONResponse({"decision": r.decision, "text": r.text, "metadata": r.metadata, "reasons": r.reasons,
+                             "findings": r.findings, "approval_id": r.approval_id},
+                            status_code={"allow": 200, "review": 202}.get(r.decision, 403))
+
+    async def memory_retrieve(self, request: Request) -> Response:
+        got = await self._data_call(request, ("principal", "store", "chunks"))
+        if isinstance(got, Response):
+            return got
+        principal, data = got
+        chunks = data["chunks"] if isinstance(data["chunks"], list) else []
+        r = self.g.data.retrieve(principal, str(data["store"]), [c for c in chunks if isinstance(c, dict)],
+                                 run_id=str(data.get("run_id", "")))
+        return JSONResponse({"ok": r.ok, "reasons": r.reasons, "dropped": r.dropped, "untrusted_data": True,
+                             "chunks": [{"text": c.text, "metadata": c.metadata, "findings": c.findings}
+                                        for c in r.chunks]}, status_code=200 if r.ok else 403)
+
     def app(self) -> Starlette:
         return Starlette(routes=[
             Route("/healthz", self.health),
             Route("/v1/bus/relay", self.bus_relay, methods=["POST"]),
             Route("/v1/bus/public-key", self.bus_key, methods=["GET"]),
+            Route("/v1/data/filter", self.data_filter, methods=["POST"]),
+            Route("/v1/memory/write", self.memory_write, methods=["POST"]),
+            Route("/v1/memory/retrieve", self.memory_retrieve, methods=["POST"]),
             Route("/v1/ingress/inspect", self.ingress, methods=["POST"]),
             Route("/v1/egress/inspect", self.egress, methods=["POST"]),
         ])

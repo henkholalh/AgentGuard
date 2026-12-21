@@ -87,6 +87,7 @@ class ToolGateway:
         breaker: CircuitBreaker,
         guard: ResultGuard,
         ledger: AuditLedger,
+        data: Any = None,
     ) -> None:
         self.cfg = cfg
         self.pdp = pdp
@@ -99,6 +100,7 @@ class ToolGateway:
         self.breaker = breaker
         self.guard = guard
         self.ledger = ledger
+        self.data = data  # DataGateway (PEP5): filters records returned by tools bound to a dataset
 
     # -- discovery ---------------------------------------------------------------
 
@@ -180,6 +182,19 @@ class ToolGateway:
 
         self.limits.commit(reservation)
         self.breaker.record_success(call.tool)
+        if tool_cfg.dataset is not None:
+            if self.data is None:
+                raw = None
+                reasons = ["data_gateway_unavailable"]
+            else:
+                read, raw = self.data.apply_to_result(call.principal, tool_cfg.dataset, raw, tool_cfg.records_path,
+                                                      call.run_id)
+                reasons = read.reasons
+            if raw is None:
+                self.ledger.append("tool_call.withheld", **audit, approval_id=approval_id, reasons=reasons)
+                return GatewayResult(Status.BLOCKED, call.call_id, call.tool, decision, approval_id=approval_id,
+                                     message="tool ran, but its data was withheld by the data gateway: "
+                                     + ", ".join(reasons))
         clean, report = self.guard.sanitize(raw)
         self.ledger.append("tool_call.completed", **audit, approval_id=approval_id, result_guard=report.to_dict())
         if report.blocked:
