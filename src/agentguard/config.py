@@ -143,6 +143,7 @@ class BudgetConfig(_Strict):
     max_repeated_calls: int = Field(default=3, ge=1)
     tool_timeout_seconds: float = Field(default=30, gt=0)
     max_argument_bytes: int = Field(default=65536, gt=0)
+    max_concurrent_calls: int | None = Field(default=8, ge=1)  # per agent, per gateway process; excess is denied
 
 
 class ApproverConfig(_Strict):

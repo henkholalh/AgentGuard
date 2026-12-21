@@ -19,6 +19,7 @@ The MCP proxy (mcp_proxy.py) and any SDK/framework integration call `call()`.
 from __future__ import annotations
 
 import enum
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -101,6 +102,19 @@ class ToolGateway:
         self.guard = guard
         self.ledger = ledger
         self.data = data  # DataGateway (PEP5): filters records returned by tools bound to a dataset
+        self._in_flight: dict[str, int] = {}
+        self._slots_lock = threading.Lock()
+
+    def _acquire_slot(self, principal_id: str, limit: int) -> bool:
+        with self._slots_lock:
+            if self._in_flight.get(principal_id, 0) >= limit:
+                return False
+            self._in_flight[principal_id] = self._in_flight.get(principal_id, 0) + 1
+            return True
+
+    def _release_slot(self, principal_id: str) -> None:
+        with self._slots_lock:
+            self._in_flight[principal_id] = max(0, self._in_flight.get(principal_id, 1) - 1)
 
     # -- discovery ---------------------------------------------------------------
 
@@ -153,32 +167,43 @@ class ToolGateway:
             self.ledger.append("approval.consumed", **audit, approval_id=approved.id, approvers=approved.approvers)
 
         tool_cfg = self.cfg.tools[call.tool]
-        reserved, reservation = self.limits.reserve(call, tool_cfg.transaction)
-        if not reserved.ok:
+        limit = self.cfg.budgets.max_concurrent_calls
+        if limit is not None and not self._acquire_slot(call.principal.id, limit):
             decision.effect = Effect.DENY
-            decision.reasons.append(reserved.reason or "transaction_limit")
-            self.ledger.append("tool_call.denied_at_reserve", **audit, reason=reserved.reason)
+            decision.reasons.append("concurrency_limit")
+            self.ledger.append("tool_call.denied_concurrency", **audit, limit=limit)
             return GatewayResult(Status.DENIED, call.call_id, call.tool, decision,
-                                 message=f"denied: {reserved.reason}")
-
-        credential = self.broker.issue(call)
-        self.budgets.record_call(call, tool_cfg)
-        timeout = tool_cfg.timeout_seconds or self.cfg.budgets.tool_timeout_seconds
+                                 message=f"denied: more than {limit} calls in flight for this agent")
         try:
-            with anyio.fail_after(timeout):
-                raw = await executor(call, credential)
-        except TimeoutError:
-            self.limits.release(reservation)
-            self.breaker.record_failure(call.tool)
-            self.ledger.append("tool_call.timeout", **audit, timeout=timeout)
-            return GatewayResult(Status.ERROR, call.call_id, call.tool, decision, approval_id=approval_id,
-                                 message=f"tool timed out after {timeout}s")
-        except Exception as exc:  # noqa: BLE001
-            self.limits.release(reservation)
-            self.breaker.record_failure(call.tool)
-            self.ledger.append("tool_call.failed", **audit, error=type(exc).__name__, detail=str(exc)[:500])
-            return GatewayResult(Status.ERROR, call.call_id, call.tool, decision, approval_id=approval_id,
-                                 message=f"tool failed: {type(exc).__name__}")
+            reserved, reservation = self.limits.reserve(call, tool_cfg.transaction)
+            if not reserved.ok:
+                decision.effect = Effect.DENY
+                decision.reasons.append(reserved.reason or "transaction_limit")
+                self.ledger.append("tool_call.denied_at_reserve", **audit, reason=reserved.reason)
+                return GatewayResult(Status.DENIED, call.call_id, call.tool, decision,
+                                     message=f"denied: {reserved.reason}")
+
+            credential = self.broker.issue(call)
+            self.budgets.record_call(call, tool_cfg)
+            timeout = tool_cfg.timeout_seconds or self.cfg.budgets.tool_timeout_seconds
+            try:
+                with anyio.fail_after(timeout):
+                    raw = await executor(call, credential)
+            except TimeoutError:
+                self.limits.release(reservation)
+                self.breaker.record_failure(call.tool)
+                self.ledger.append("tool_call.timeout", **audit, timeout=timeout)
+                return GatewayResult(Status.ERROR, call.call_id, call.tool, decision, approval_id=approval_id,
+                                     message=f"tool timed out after {timeout}s")
+            except Exception as exc:  # noqa: BLE001
+                self.limits.release(reservation)
+                self.breaker.record_failure(call.tool)
+                self.ledger.append("tool_call.failed", **audit, error=type(exc).__name__, detail=str(exc)[:500])
+                return GatewayResult(Status.ERROR, call.call_id, call.tool, decision, approval_id=approval_id,
+                                     message=f"tool failed: {type(exc).__name__}")
+        finally:
+            if limit is not None:
+                self._release_slot(call.principal.id)
 
         self.limits.commit(reservation)
         self.breaker.record_success(call.tool)

@@ -29,7 +29,7 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 **Milestone 6: cloud adapters.** Secret providers, PostgreSQL state and a shared audit chain, cloud log sinks, deployment templates.
 **Milestone 7: evaluation pipeline and release gate.** Red-team corpus with mutations, policy invariants, policy test cases, baseline gate, policy change preview, CI.
 **Milestone 8: model classifier adapters.** Azure Prompt Shields, AWS Bedrock Guardrails, Google Model Armor and self-hosted models, on every content surface, measured by the eval.
-**Milestone 9: monitoring and automatic containment.** OpenTelemetry metrics and traces, deterministic alert rules, Slack/Teams/webhook alerts, kill switch engaged automatically by rule, audited kill switch changes, latency benchmark (248 tests, passing on both SQLite and PostgreSQL).
+**Milestone 9: monitoring and automatic containment.** OpenTelemetry metrics and traces, deterministic alert rules, Slack/Teams/webhook alerts, kill switch engaged automatically by rule, audited kill switch changes, latency benchmark (249 tests, passing on both SQLite and PostgreSQL).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -37,7 +37,7 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 | Authorization | `control_plane/authorization.py` | Cedar policies (evaluation errors = deny) |
 | Tool registry & permissions | `control_plane/tool_registry.py` | config allowlist, JSON Schema, pinned fingerprints |
 | Transaction limits | `control_plane/transaction_limits.py` | per-call, rolling 24h amount, hourly/daily rate; atomic reserve/commit |
-| Execution budgets | `control_plane/budgets.py` | tool calls, wall-clock, cost, tokens, loop detection |
+| Execution budgets | `control_plane/budgets.py` | tool calls, wall-clock, cost, tokens, loop detection; concurrent calls per agent (`budgets.max_concurrent_calls`, per process) |
 | Access policy | `control_plane/access_policy.py` | clearance vs data classification, tenant isolation |
 | Approval service (HITL) | `control_plane/approvals.py` | plan-hash bound, single-use, expiring, four-eyes for tier 3, verified approvers only |
 | Approver identity | `identity/oidc.py`, `identity/slack.py` | OIDC tokens from any IdP (signature, issuer, audience, age, group, MFA); signed Slack requests |
@@ -80,7 +80,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 248 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
+pytest                          # 249 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -410,7 +410,7 @@ The enforcement core has no cloud dependency. Everything provider-specific sits 
 | shared state (`state.backend`) | SQLite | RDS / Aurora PostgreSQL | Azure Database for PostgreSQL | Cloud SQL for PostgreSQL | built |
 | audit chain (`audit.backend`) | JSONL file | database table | database table | database table | built |
 | audit copies (`audit.sinks`) | stdout | stdout → CloudWatch, or direct CloudWatch Logs | stdout → Container Insights, or Logs Ingestion API | stdout → Cloud Logging, or direct | built |
-| content-safety classifier | patterns | Bedrock Guardrails | AI Content Safety | Model Armor | planned |
+| content-safety classifier | patterns, self-hosted model | Bedrock Guardrails | AI Content Safety Prompt Shields | Model Armor | built (not tested against live services) |
 | per-call cloud credentials | HMAC tokens | STS | Managed Identity | service account impersonation | planned |
 
 **Why PostgreSQL rather than DynamoDB, Cosmos DB or Firestore.** Every cloud runs managed PostgreSQL, so one implementation with real transactions runs everywhere. `transaction()` takes a transaction-scoped advisory lock. Approvals, transaction limits, nonces, bus messages and the audit chain therefore stay atomic across any number of replicas. The whole test suite runs on both backends (`AGENTGUARD_TEST_BACKEND=postgres pytest`).

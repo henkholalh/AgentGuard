@@ -159,3 +159,33 @@ def test_cli_kill_switch_is_audited(tmp_path, monkeypatch):
     ks = [e for e in entries if e["event"] == "killswitch.engaged"]
     assert ks and ks[0]["data"]["actor"] == "cli:oncall-anna" and ks[0]["data"]["reason"] == "drill"
     assert main(["monitor", "-c", str(path), "--from-start", "--once"]) == 0
+
+
+async def test_concurrency_limit_per_agent():
+    import anyio
+
+    cfg = make_config()
+    cfg.budgets.max_concurrent_calls = 2
+    g = Guardrails.from_config(cfg, credential_secret=SECRET, approval_channels=[])
+    ops = g.config.principal("ops-agent")
+    gate = anyio.Event()
+
+    async def slow(call, cred):
+        await gate.wait()
+        return {"ok": True}
+
+    results = []
+
+    async def one(i):
+        results.append(await g.gateway.call(ToolCall(ops, "ticket", {"title": f"t{i}"}, f"r{i}"), slow))
+
+    async with anyio.create_task_group() as tg:
+        for i in range(3):
+            tg.start_soon(one, i)
+        await anyio.sleep(0.05)
+        gate.set()
+    statuses = sorted(r.status.value for r in results)
+    assert statuses.count("denied") == 1 and statuses.count("ok") == 2
+    denied = next(r for r in results if r.status.value == "denied")
+    assert "concurrency_limit" in denied.decision.reasons
+    assert g.gateway._in_flight["ops-agent"] == 0                       # slots released
