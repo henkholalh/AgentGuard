@@ -28,7 +28,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 **Milestone 5: data gateway (PEP5).** Working and tested.
 **Milestone 6: cloud adapters.** Secret providers, PostgreSQL state and a shared audit chain, cloud log sinks, deployment templates.
 **Milestone 7: evaluation pipeline and release gate.** Red-team corpus with mutations, policy invariants, policy test cases, baseline gate, policy change preview, CI.
-**Milestone 8: model classifier adapters.** Azure Prompt Shields, AWS Bedrock Guardrails, Google Model Armor and self-hosted models, on every content surface, measured by the eval (240 tests, passing on both SQLite and PostgreSQL).
+**Milestone 8: model classifier adapters.** Azure Prompt Shields, AWS Bedrock Guardrails, Google Model Armor and self-hosted models, on every content surface, measured by the eval.
+**Milestone 9: monitoring and automatic containment.** OpenTelemetry metrics and traces, deterministic alert rules, Slack/Teams/webhook alerts, kill switch engaged automatically by rule, audited kill switch changes, latency benchmark (248 tests, passing on both SQLite and PostgreSQL).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -79,7 +80,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 240 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
+pytest                          # 248 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -285,6 +286,71 @@ On the example configuration:
 
 **Read the last row carefully.** Pattern detectors resist rewriting tricks on phrasings they know, but they don't generalise to new wordings. That is why every decision that matters (authorization, approvals, limits, tenancy) is deterministic and independent of detection: an injection that slips past detection still can't grant itself authority. To raise detection, plug in a model classifier (Bedrock Guardrails, Azure Prompt Shields, Model Armor or a local model) and measure it with `--classifier`.
 
+## Monitoring, alerts and automatic containment
+
+Every enforcement point already writes to the hash-chained audit ledger. Monitoring reads that one stream, so nothing can be enforced without being visible.
+
+**OpenTelemetry** (`pip install 'agentguard[otel]'`, `observability.otel.enabled: true`). The destination comes from the standard `OTEL_EXPORTER_OTLP_*` variables, so it works with any OTLP backend: Grafana, Datadog, Honeycomb, Azure Monitor, AWS (through the ADOT collector) and Google Cloud.
+
+| Metric | Attributes |
+|---|---|
+| `agentguard.decisions` | `pep` (tool, ingress, egress, bus, memory, data), `effect`, `reason`, `principal`, `tool` |
+| `agentguard.detections` | `pep`, `category` (e.g. `override_instructions`, `hidden_unicode`, `secret:AWS_ACCESS_KEY`) |
+| `agentguard.approvals` | `status` (requested, approved, refused, rejected, consumed), `approver` |
+| `agentguard.auth_failures`, `agentguard.killswitch`, `agentguard.tool_errors`, `agentguard.alerts` | |
+
+One span per audit entry, with `run_id`, `call_id` and the entry hash, so a trace links back to the tamper-evident record.
+
+**Alert rules** are deterministic: count matching events per group within a window, fire once, then cool down. The built-in rules are:
+
+| Rule | Fires when | Severity |
+|---|---|---|
+| `kill-switch-engaged` | anyone or anything engages the kill switch | critical |
+| `injection-burst` | 5 detections for one agent in 10 minutes | high |
+| `secret-leak-attempt` | a secret is detected in an agent's output | high |
+| `approval-refusals` | 3 refused approval attempts by one approver in 10 minutes (stolen or misused approver account) | high |
+| `auth-failures` | 10 failed logins on one surface in 5 minutes | high |
+| `classifier-errors` | 5 classifier failures in 5 minutes | high |
+| `deny-spike` | 20 denials for one agent in 5 minutes | medium |
+| `tool-failures` | 10 failures of one tool in 5 minutes | medium |
+
+**Automatic containment.** A rule with `action: kill_switch` engages the kill switch for that agent when it fires, so an agent under attack stops within seconds without waiting for a human:
+
+```yaml
+observability:
+  alert_rules:
+    - name: contain-injected-agent
+      match: {signal: detection}
+      group_by: principal
+      threshold: 3
+      window_seconds: 120
+      severity: high
+      action: kill_switch
+  alert_channels:
+    - {type: webhook, url_secret: AGENTGUARD_TEAMS_WEBHOOK, format: teams, min_severity: high}
+```
+
+How alerting is deployed:
+- **Where rules run.** Run `agentguard monitor -c guardrails.yaml` once per deployment. It follows the shared ledger (database or file), so rules count events from every replica. `in_process_alerts: true` evaluates inside each process instead, for single-node setups.
+- **Delivery.** Alerts go to stdout, a generic webhook, Slack, or Teams (Adaptive Card through Teams Workflows). Delivery runs in the background and can never slow down or break enforcement.
+- **Auditing.** Every alert is written to the ledger. Every kill switch change records who made it: `cli:<user>`, `alert:<rule>` or the application.
+
+## Performance
+
+`python benchmarks/bench.py` measures the guardrail's own overhead, in-process, on the example configuration. It uses SQLite state and a file audit chain, and the tool itself does nothing. Results from a x86_64 Darwin laptop, Python 3.12.13, n=2000, in milliseconds:
+
+| Check | p50 | p95 | p99 |
+|---|---|---|---|
+| PDP decision (Cedar + limits), allowed | 0.64 | 0.75 | 0.91 |
+| PDP decision, denied | 0.61 | 0.75 | 0.93 |
+| Tool gateway, full allowed call (PDP, budget, credential, result scan, audit) | 1.93 | 2.72 | 3.18 |
+| Ingress check, short prompt | 0.54 | 0.81 | 1.01 |
+| Ingress check, 1.6 KB document | 2.48 | 3.41 | 4.06 |
+| Tool result scan, 1.6 KB | 1.47 | 1.82 | 2.23 |
+| Egress check, 1.6 KB answer | 1.98 | 2.43 | 2.94 |
+
+A guarded tool call adds about 2 to 3 ms. A model call takes hundreds of milliseconds to seconds. Model classifiers, if configured, add one network round trip each; results are cached per text. With PostgreSQL, add your database round trips. Run the script on your own hardware before quoting numbers.
+
 ## Model classifiers
 
 Pattern detection catches known phrasings, including rewritten ones, but not new wordings (about 17% on the unseen-phrasings suite). Model classifiers fill that gap. Configure them under `classifiers`:
@@ -369,11 +435,11 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 - **Invariants for MCP tools use your config's constraints and `examples`, not the server's live schema.** Provide realistic `examples` in a cases file.
 - **SQLite state suits a single host.** Use `state.backend: postgres` for multiple replicas.
 - **The cloud SDK adapters were tested against emulators, not live clouds.** AWS Secrets Manager and CloudWatch Logs run against moto; the Azure and GCP adapters run against stand-in clients that copy the SDK interfaces. PostgreSQL is tested against a real server. Rehearse in a non-production account before go-live.
+- **Alerting was tested in-process and against a shared SQLite/PostgreSQL ledger.** It was not tested against a live Teams/Slack webhook or a live OTLP backend; the OTel export is tested with the SDK's in-memory readers.
 - **The Kubernetes overlays are templates.** They parse, but they were not rendered with kustomize or applied to a cluster here. Fill in the placeholders (ACCOUNT_ID, KEY_VAULT_NAME, PROJECT_ID, …).
 
 ## Roadmap
 
-1. **More approval channels.** Teams, plus a web approval page with sign-in.
-2. **Observability.** OpenTelemetry export, anomaly alerts.
-3. **Per-call cloud credentials.** STS / Managed Identity / service-account impersonation instead of HMAC tokens.
-4. **Remote MCP gateway.** Streamable HTTP with per-agent authentication, so the Tool/MCP gateway can run as a shared service.
+1. **More approval channels.** Teams, plus a web approval page with sign-in. (Teams alerts already work.)
+2. **Per-call cloud credentials.** STS / Managed Identity / service-account impersonation instead of HMAC tokens.
+3. **Remote MCP gateway.** Streamable HTTP with per-agent authentication, so the Tool/MCP gateway can run as a shared service.

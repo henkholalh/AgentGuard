@@ -214,16 +214,17 @@ def cmd_approval_server(args: argparse.Namespace) -> int:
 
 
 def cmd_kill(args: argparse.Namespace) -> int:
-    from .cloud.runtime import open_store
-    from .cloud.secrets import open_secrets
+    from .cloud.runtime import open_runtime
 
     cfg = _load(args)
-    ks = KillSwitch(open_store(cfg, open_secrets(cfg.secrets, cfg.base_dir)))
+    rt = open_runtime(cfg)
+    actor = os.environ.get("USER") or os.environ.get("USERNAME") or "cli"
+    ks = KillSwitch(rt.store, ledger=rt.ledger)
     if args.action == "engage":
-        ks.engage(args.scope, args.target or "*", args.reason)
+        ks.engage(args.scope, args.target or "*", args.reason, actor=f"cli:{actor}")
         print(f"kill switch engaged: {args.scope} {args.target or '*'}")
     elif args.action == "release":
-        print("released" if ks.release(args.scope, args.target or "*") else "was not engaged")
+        print("released" if ks.release(args.scope, args.target or "*", actor=f"cli:{actor}") else "was not engaged")
     else:
         rows = ks.status()
         for r in rows:
@@ -318,6 +319,28 @@ def cmd_policy_diff(args: argparse.Namespace) -> int:
         print(f"  {ch['pair']:40} {b.get('effect', '-'):17} -> {a.get('effect', '-'):17} "
               f"tier {b.get('tier', '-')} -> {a.get('tier', '-')}  {', '.join(a.get('reasons', []))}")
     return 1 if changes and args.fail_on_change else 0
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    from .cloud.runtime import open_runtime
+    from .observability.alerts import AlertEngine, default_rules, follow
+
+    cfg = _load(args)
+    rt = open_runtime(cfg)
+    obs = cfg.observability
+    rules = (default_rules() if obs.default_alert_rules else []) + list(obs.alert_rules)
+    engine = AlertEngine(rules, obs.alert_channels, ledger=rt.ledger, killswitch=KillSwitch(rt.store, ledger=rt.ledger),
+                         secrets=rt.secrets)
+    where = "database" if rt.ledger.store is not None else str(rt.ledger.path or "memory")
+    print(f"monitoring audit ledger ({where}) with {len(rules)} alert rules", file=sys.stderr)
+    try:
+        follow(rt.ledger, [engine], start_seq=0 if args.from_start else None, poll_seconds=args.poll,
+               max_loops=1 if args.once else None)
+    except KeyboardInterrupt:
+        pass
+    engine.flush()
+    print(f"alerts fired: {len(engine.fired)}", file=sys.stderr)
+    return 0
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -418,6 +441,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--cases", action="append", help="YAML file with `examples` for tool arguments")
     sp.add_argument("--fail-on-change", action="store_true")
     sp.set_defaults(fn=cmd_policy_diff)
+
+    sp = with_config(sub.add_parser("monitor", help="follow the shared audit ledger and evaluate alert rules"))
+    sp.add_argument("--from-start", action="store_true", help="replay the whole ledger (default: new events only)")
+    sp.add_argument("--once", action="store_true", help="process what is there and exit")
+    sp.add_argument("--poll", type=float, default=2.0, help="seconds between polls")
+    sp.set_defaults(fn=cmd_monitor)
 
     sp = with_config(sub.add_parser("audit", help="audit ledger"))
     sp.add_argument("action", choices=["verify"])

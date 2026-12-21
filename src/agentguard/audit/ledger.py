@@ -142,6 +142,9 @@ class AuditLedger:
                 pass
         return entry
 
+    def add_sink(self, sink: Callable[[dict[str, Any]], None]) -> None:
+        self._sinks.append(sink)
+
     def entries(self) -> list[dict[str, Any]]:
         if self.store is not None:
             return [json.loads(r[0]) for r in self.store.query("SELECT entry FROM audit_log ORDER BY seq")]

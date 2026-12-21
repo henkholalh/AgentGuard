@@ -546,6 +546,53 @@ class ClassifierConfig(_Strict):
         return self.name or self.type
 
 
+class AlertRule(_Strict):
+    name: str
+    match: dict[str, str] = Field(default_factory=dict)  # signal/event/pep/effect/reason/category; '*' globs
+    group_by: str | None = None                          # e.g. principal, tool, approver
+    threshold: int = Field(default=1, ge=1)
+    window_seconds: int = Field(default=300, ge=1)
+    cooldown_seconds: int = Field(default=900, ge=0)
+    severity: Literal["low", "medium", "high", "critical"] = "medium"
+    action: Literal["none", "kill_switch"] = "none"     # kill_switch: engage for the group's principal
+
+    @model_validator(mode="after")
+    def _action(self) -> AlertRule:
+        if self.action == "kill_switch" and self.group_by != "principal":
+            raise ValueError(f"alert rule {self.name}: action kill_switch needs group_by: principal")
+        return self
+
+
+class AlertChannel(_Strict):
+    type: Literal["stdout", "webhook"]
+    url_secret: str | None = None                        # webhook URL is a secret (it authorizes posting)
+    format: Literal["generic", "slack", "teams"] = "generic"
+    min_severity: Literal["low", "medium", "high", "critical"] = "medium"
+
+    @model_validator(mode="after")
+    def _url(self) -> AlertChannel:
+        if self.type == "webhook" and not self.url_secret:
+            raise ValueError("webhook alert channel needs url_secret")
+        return self
+
+
+class OTelConfig(_Strict):
+    enabled: bool = False
+    service_name: str = "agentguard"
+    traces: bool = True
+    metrics: bool = True
+    # endpoint and headers come from the standard OTEL_EXPORTER_OTLP_* environment variables
+
+
+class ObservabilityConfig(_Strict):
+    otel: OTelConfig = Field(default_factory=OTelConfig)
+    default_alert_rules: bool = True
+    alert_rules: list[AlertRule] = Field(default_factory=list)
+    alert_channels: list[AlertChannel] = Field(default_factory=lambda: [AlertChannel(type="stdout")])
+    in_process_alerts: bool = False                      # True: each process evaluates its own events;
+                                                         # default: run `agentguard monitor` for a global view
+
+
 class GuardrailConfig(_Strict):
     policy_version: str
     cedar_policies: str | None = None
@@ -572,6 +619,7 @@ class GuardrailConfig(_Strict):
     state: StateConfig = Field(default_factory=StateConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
     classifiers: list[ClassifierConfig] = Field(default_factory=list)
+    observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
 
     base_dir: Path = Field(default=Path("."), exclude=True)
 

@@ -1,0 +1,43 @@
+{
+  "python": "3.12.13",
+  "machine": "x86_64",
+  "system": "Darwin",
+  "n": 2000,
+  "results_ms": {
+    "PDP decision (Cedar + limits), allowed": {
+      "p50": 0.636,
+      "p95": 0.753,
+      "p99": 0.913
+    },
+    "PDP decision, denied": {
+      "p50": 0.606,
+      "p95": 0.751,
+      "p99": 0.932
+    },
+    "Tool gateway, full allowed call (PDP, budget, credential, result scan, audit)": {
+      "p50": 1.927,
+      "p95": 2.717,
+      "p99": 3.176
+    },
+    "Ingress check, short prompt": {
+      "p50": 0.544,
+      "p95": 0.814,
+      "p99": 1.007
+    },
+    "Ingress check, 1.6 KB document": {
+      "p50": 2.481,
+      "p95": 3.409,
+      "p99": 4.06
+    },
+    "Tool result scan, 1.6 KB": {
+      "p50": 1.473,
+      "p95": 1.82,
+      "p99": 2.225
+    },
+    "Egress check, 1.6 KB answer": {
+      "p50": 1.981,
+      "p95": 2.434,
+      "p99": 2.935
+    }
+  }
+}

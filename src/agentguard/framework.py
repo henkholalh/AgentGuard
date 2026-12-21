@@ -112,7 +112,7 @@ class Guardrails:
             value = secret(cfg.credential_secret_env, "credential secret")
             credential_secret = value.encode("utf-8") if value else secrets.token_bytes(32)
         broker = CredentialBroker(credential_secret, store, cfg.credential_ttl_seconds)
-        killswitch = KillSwitch(store)
+        killswitch = KillSwitch(store, ledger=ledger)
         breaker = CircuitBreaker(store, cfg.circuit_breaker.failure_threshold, cfg.circuit_breaker.cooldown_seconds)
         guard = ResultGuard(cfg.result_guard, classifiers)
         pdp = PolicyDecisionPoint(cfg, registry, authorizer, access, limits, budgets, killswitch, breaker, approvals)
@@ -131,6 +131,13 @@ class Guardrails:
                                      "restarts)", warn_if_missing=any(p.public_key for p in cfg.principals.values()))
             bus_signing_key = bus_signing_key or generate_keypair()[0]
         bus = MessageBus(cfg, store, authorizer, killswitch, ledger, bus_signing_key, classifiers=classifiers)
+        obs = cfg.observability
+        if obs.in_process_alerts:
+            from .observability.alerts import AlertEngine, default_rules
+
+            rules = (default_rules() if obs.default_alert_rules else []) + list(obs.alert_rules)
+            ledger.add_sink(AlertEngine(rules, obs.alert_channels, ledger=ledger, killswitch=killswitch,
+                                        secrets=runtime.secrets))
         ledger.append("framework.started", policy_version=cfg.policy_version, tools=sorted(cfg.tools))
         return cls(cfg, store, ledger, registry, authorizer, access, limits, budgets, approvals, broker, killswitch,
                    breaker, guard, pdp, gateway, ingress, egress, bus, data, runtime)

@@ -18,23 +18,33 @@ SCOPES = ("global", "principal", "tool")
 
 
 class KillSwitch:
-    def __init__(self, store: StateStore, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, store: StateStore, clock: Callable[[], float] = time.time, ledger: Any = None) -> None:
         self._store = store
         self._clock = clock
+        self._ledger = ledger  # every engage/release is audited
 
-    def engage(self, scope: str = "global", target: str = "*", reason: str | None = None) -> None:
+    def engage(self, scope: str = "global", target: str = "*", reason: str | None = None,
+               actor: str = "operator") -> None:
         if scope not in SCOPES:
             raise ValueError(f"scope must be one of {SCOPES}")
+        target = "*" if scope == "global" else target
         self._store.execute(
             "INSERT INTO kill_switch(scope, target, engaged_at, reason) VALUES (?,?,?,?) ON CONFLICT(scope, target)"
             " DO UPDATE SET engaged_at=excluded.engaged_at, reason=excluded.reason",
-            (scope, "*" if scope == "global" else target, self._clock(), reason),
+            (scope, target, self._clock(), reason),
         )
+        if self._ledger is not None:
+            self._ledger.append("killswitch.engaged", scope=scope, target=target, reason=reason, actor=actor)
 
-    def release(self, scope: str = "global", target: str = "*") -> bool:
-        return self._store.execute(
-            "DELETE FROM kill_switch WHERE scope=? AND target=?", (scope, "*" if scope == "global" else target)
-        ) > 0
+    def release(self, scope: str = "global", target: str = "*", actor: str = "operator") -> bool:
+        target = "*" if scope == "global" else target
+        released = self._store.execute("DELETE FROM kill_switch WHERE scope=? AND target=?", (scope, target)) > 0
+        if self._ledger is not None and released:
+            self._ledger.append("killswitch.released", scope=scope, target=target, actor=actor)
+        return released
+
+    def is_engaged(self, scope: str, target: str) -> bool:
+        return bool(self._store.query("SELECT 1 FROM kill_switch WHERE scope=? AND target=?", (scope, target)))
 
     def status(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self._store.query("SELECT * FROM kill_switch ORDER BY engaged_at")]

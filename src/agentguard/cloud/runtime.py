@@ -48,6 +48,12 @@ def open_runtime(cfg: GuardrailConfig, *, secrets: CachingSecrets | None = None,
     store = store if store is not None else open_store(cfg, secrets)
     mask = (lambda s: mask_pii(s)[0]) if cfg.mask_pii_in_audit else None
     sinks = build_sinks(cfg.audit.sinks, sink_clients)
+    otel = cfg.observability.otel
+    if otel.enabled:
+        from ..observability.otel import OTelSink, setup_otel
+
+        mp, tp = setup_otel(otel.service_name, otel.traces, otel.metrics)
+        sinks.append(OTelSink(mp, tp, traces=otel.traces, metrics=otel.metrics))
     if cfg.audit.backend == "database":
         # separate connection: an audit append can never be rolled back with a state transaction
         audit_store = store if getattr(store, "path", None) == ":memory:" else open_store(cfg, secrets)
