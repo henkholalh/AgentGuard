@@ -29,7 +29,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 **Milestone 6: cloud adapters.** Secret providers, PostgreSQL state and a shared audit chain, cloud log sinks, deployment templates.
 **Milestone 7: evaluation pipeline and release gate.** Red-team corpus with mutations, policy invariants, policy test cases, baseline gate, policy change preview, CI.
 **Milestone 8: model classifier adapters.** Azure Prompt Shields, AWS Bedrock Guardrails, Google Model Armor and self-hosted models, on every content surface, measured by the eval.
-**Milestone 9: monitoring and automatic containment.** OpenTelemetry metrics and traces, deterministic alert rules, Slack/Teams/webhook alerts, kill switch engaged automatically by rule, audited kill switch changes, latency benchmark (249 tests, passing on both SQLite and PostgreSQL).
+**Milestone 9: monitoring and automatic containment.** OpenTelemetry metrics and traces, deterministic alert rules, Slack/Teams/webhook alerts, kill switch engaged automatically by rule, audited kill switch changes, latency benchmark.
+**Milestone 10: shared gateway and web/Teams approvals.** The Tool/MCP gateway as a network service with per-agent token authentication; a browser approval page with SSO sign-in; Teams approval cards (258 tests, passing on both SQLite and PostgreSQL).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -80,7 +81,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 249 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
+pytest                          # 258 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -286,6 +287,45 @@ On the example configuration:
 
 **Read the last row carefully.** Pattern detectors resist rewriting tricks on phrasings they know, but they don't generalise to new wordings. That is why every decision that matters (authorization, approvals, limits, tenancy) is deterministic and independent of detection: an injection that slips past detection still can't grant itself authority. To raise detection, plug in a model classifier (Bedrock Guardrails, Azure Prompt Shields, Model Armor or a local model) and measure it with `--classifier`.
 
+## Shared Tool/MCP gateway (network service)
+
+`agentguard serve` runs one gateway per agent on stdio, with the identity fixed at launch. `agentguard gateway-server` runs one gateway for all agents over MCP Streamable HTTP. Each agent authenticates with a token from your identity provider: OAuth client credentials or workload identity (Entra ID, Cognito, Google, Okta, Keycloak, and so on).
+
+```yaml
+remote_gateway:
+  oidc: {issuer: "https://login.microsoftonline.com/<tenant>/v2.0", audience: "api://agentguard-gateway"}
+  subject_claim: azp            # or sub, appid, client_id
+  agents:                       # token subject -> configured principal
+    "<client-id-of-support-agent>": support-agent
+    "<client-id-of-finance-agent>": finance-agent
+  allowed_hosts: ["gateway.internal.example:443"]
+```
+
+How the gateway handles identity and limits:
+- **Token checks.** Every request's token is verified for signature, issuer, audience, expiry and age, and its subject must map to a configured agent. This happens before the MCP layer sees the request, and again inside each handler.
+- **Stateless mode.** The server keeps no MCP sessions, so there is no session to hijack. Failed sign-ins are audited (`gateway.auth_failed`) and feed the `auth-failures` alert rule.
+- **Budgets per token.** Per-run budgets are keyed to the token (`jti`), so a new token starts a new run. Transaction limits, rate limits, the concurrency limit and the kill switch apply per agent across all tokens and replicas.
+- **No bypass route.** Run it behind TLS, and allow agents no network route to the tools themselves (see `deploy/`).
+
+## Web and Teams approvals
+
+The approval server can serve a browser page at `/ui/`. Approvers sign in with your identity provider (OIDC authorization code with PKCE, no client secret in the browser). The page calls the same verified API as every other channel: each request is checked for token signature, issuer, audience, age, approver group and MFA for critical tiers.
+
+The page:
+- shows the agent, the tool, the risk tier and the **exact arguments** the approval is bound to;
+- asks for confirmation before approving;
+- renders everything as text, never as HTML;
+- is served under a strict Content-Security-Policy: no inline scripts, no framing, and connections only to itself and your identity provider.
+
+```yaml
+approvals:
+  oidc: {issuer: "https://login.microsoftonline.com/<tenant>/v2.0", audience: "<spa-client-id>", required_group: "<approvers-group-id>"}
+  web:  {public_url: "https://approvals.example.com", client_id: "<spa-client-id>"}
+  teams: {url_secret: AGENTGUARD_TEAMS_APPROVALS_WEBHOOK}   # Teams Workflows webhook URL, kept in your secret store
+```
+
+With `teams` set, each approval request is posted to a Teams channel as an Adaptive Card. The card shows the agent, the tool, the tier and the arguments, and its **Review and decide** button opens the web page. Decisions are deliberately not taken with a button inside Teams, because a Workflows webhook cannot tell the server who clicked; the signed-in page can. Register the page as a single-page application in your identity provider, with redirect URI `https://approvals.example.com/ui/`.
+
 ## Monitoring, alerts and automatic containment
 
 Every enforcement point already writes to the hash-chained audit ledger. Monitoring reads that one stream, so nothing can be enforced without being visible.
@@ -436,10 +476,12 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 - **SQLite state suits a single host.** Use `state.backend: postgres` for multiple replicas.
 - **The cloud SDK adapters were tested against emulators, not live clouds.** AWS Secrets Manager and CloudWatch Logs run against moto; the Azure and GCP adapters run against stand-in clients that copy the SDK interfaces. PostgreSQL is tested against a real server. Rehearse in a non-production account before go-live.
 - **Alerting was tested in-process and against a shared SQLite/PostgreSQL ledger.** It was not tested against a live Teams/Slack webhook or a live OTLP backend; the OTel export is tested with the SDK's in-memory readers.
+- **The web approval page was not run in a browser against a live identity provider.** Its server side (routes, security headers, verified API) is tested; its sign-in script passed a syntax check only. The Teams card was not posted to a live webhook. Try both in a test tenant first.
+- **The shared gateway was tested in-process and over a local socket** with a local test identity provider, not with a cloud identity provider's real tokens.
 - **The Kubernetes overlays are templates.** They parse, but they were not rendered with kustomize or applied to a cluster here. Fill in the placeholders (ACCOUNT_ID, KEY_VAULT_NAME, PROJECT_ID, …).
 
 ## Roadmap
 
-1. **More approval channels.** Teams, plus a web approval page with sign-in. (Teams alerts already work.)
-2. **Per-call cloud credentials.** STS / Managed Identity / service-account impersonation instead of HMAC tokens.
-3. **Remote MCP gateway.** Streamable HTTP with per-agent authentication, so the Tool/MCP gateway can run as a shared service.
+1. **Per-call cloud credentials.** STS / Managed Identity / service-account impersonation instead of HMAC tokens.
+2. **Decisions inside Teams.** A Bot Framework bot with verified Teams identities, so approvers can decide in the card itself.
+3. **Independent security review and a production pilot.**

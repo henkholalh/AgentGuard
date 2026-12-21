@@ -211,3 +211,13 @@ data:                            # PEP5: what agents read from systems and write
 #     url: http://localhost:8000/classify
 #     positive_labels: [INJECTION, JAILBREAK]
 #     threshold: 0.8
+
+# Shared Tool/MCP gateway (optional): `agentguard gateway-server -c guardrails.yaml`
+# remote_gateway:
+#   oidc: {issuer: "https://login.microsoftonline.com/<tenant>/v2.0", audience: "api://agentguard-gateway"}
+#   subject_claim: azp
+#   agents: {"<client-id-of-support-agent>": support-agent}
+#
+# Web and Teams approvals (optional), added under `approvals:`
+#   web:   {public_url: "https://approvals.example.com", client_id: "<spa-client-id>"}
+#   teams: {url_secret: AGENTGUARD_TEAMS_APPROVALS_WEBHOOK}

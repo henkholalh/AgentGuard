@@ -163,3 +163,90 @@ def test_ledger_safe_across_processes(tmp_path):
     ledger = AuditLedger(path)
     assert len(ledger.entries()) == 160
     assert ledger.verify() == (True, None)
+
+
+# -- web approval page and Teams ---------------------------------------------------------
+
+def web_env(tmp_path):
+    from agentguard.config import GuardrailConfig
+
+    idp = LocalIdP()
+    data = make_config(audit_path=str(tmp_path / "a.jsonl")).model_dump()
+    data["approvals"].update({
+        "approvers": {"alice": {"emails": ["alice@example.com"]}, "bob": {"emails": ["bob@example.com"]}},
+        "oidc": {"issuer": idp.issuer, "audience": "spa-client"},
+        "web": {"public_url": "https://approvals.example.com", "client_id": "spa-client",
+                "extra_connect_origins": ["https://token.idp.example"]},
+        "teams": {"url_secret": "AGENTGUARD_TEAMS_APPROVALS_WEBHOOK"},
+    })
+    data.pop("base_dir", None)
+    cfg = GuardrailConfig.model_validate(data)
+    g = Guardrails.from_config(cfg, credential_secret=SECRET, approval_channels=[])
+    api = ApprovalAPI(cfg, g.approvals, g.ledger, oidc=OIDCVerifier(cfg.approvals.oidc, cfg.approvals.approvers,
+                                                                   jwks=idp.jwks))
+    return g, idp, TestClient(api.app())
+
+
+def test_web_page_is_served_with_strict_security_headers(tmp_path):
+    g, idp, client = web_env(tmp_path)
+    r = client.get("/ui/")
+    assert r.status_code == 200 and "AgentGuard approvals" in r.text and "<script src=\"/ui/approvals.js\">" in r.text
+    csp = r.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "unsafe-inline" not in csp and "frame-ancestors 'none'" in csp
+    assert "https://idp.local.test" in csp and "https://token.idp.example" in csp
+    assert r.headers["x-frame-options"] == "DENY" and r.headers["referrer-policy"] == "no-referrer"
+    js = client.get("/ui/approvals.js")
+    assert js.headers["content-type"].startswith("text/javascript") and "code_challenge_method" in js.text
+    assert "innerHTML" not in js.text                                   # server data rendered as text only
+    assert client.get("/ui/../approval_server.py").status_code == 404
+    assert client.get("/ui/secrets.txt").status_code == 404
+    conf = client.get("/ui/config.json").json()
+    assert conf == {"issuer": idp.issuer, "client_id": "spa-client", "scope": "openid profile email",
+                    "use_token": "id_token", "redirect_uri": "https://approvals.example.com/ui/", "api_base": ""}
+
+
+def test_web_flow_token_from_sign_in_approves_through_verified_api(tmp_path):
+    g, idp, client = web_env(tmp_path)
+    pending = g.approvals.request(ToolCall(g.config.principal("ops-agent"), "restart", {"host": "a", "env": "prod"},
+                                           "r1"), 3)
+    token = idp.token("sub-alice", email="alice@example.com", audience="spa-client")   # what PKCE sign-in returns
+    listed = client.get("/v1/approvals", headers={"Authorization": f"Bearer {token}"}).json()["approvals"]
+    assert [a["id"] for a in listed] == [pending.id] and "plan_hash" not in listed[0]
+    r = client.post(f"/v1/approvals/{pending.id}/approve", headers={"Authorization": f"Bearer {token}"}, json={})
+    assert r.status_code == 200 and r.json()["status"] == "pending"     # tier 3: needs a second person
+    again = client.post(f"/v1/approvals/{pending.id}/approve", headers={"Authorization": f"Bearer {token}"}, json={})
+    assert again.status_code == 403                                     # same person cannot approve twice
+
+
+def test_web_and_teams_config_validation():
+    from agentguard.config import GuardrailConfig
+
+    base = make_config().model_dump()
+    base.pop("base_dir", None)
+    bad = dict(base, approvals={**base["approvals"], "teams": {}})
+    with pytest.raises(ValueError, match="needs approvals.web"):
+        GuardrailConfig.model_validate(bad)
+    bad = dict(base, approvals={**base["approvals"], "web": {"public_url": "https://a.example", "client_id": "c"}})
+    with pytest.raises(ValueError, match="needs approvals.oidc"):
+        GuardrailConfig.model_validate(bad)
+    with pytest.raises(ValueError, match="https"):
+        GuardrailConfig.model_validate(dict(base, approvals={**base["approvals"], "oidc": {"issuer": "https://i",
+                                       "audience": "a"}, "web": {"public_url": "http://a.example", "client_id": "c"}}))
+
+
+def test_teams_card_links_to_verified_page():
+    from agentguard.identity.teams import TeamsApprovalChannel
+
+    g = Guardrails.from_config(make_config(), credential_secret=SECRET, approval_channels=[])
+    posted = []
+    g.approvals.add_channel(TeamsApprovalChannel("https://teams.example/hook", "https://approvals.example.com",
+                                                 transport=lambda u, b, h: posted.append(json.loads(b)) or 202,
+                                                 background=False))
+    req = g.approvals.request(ToolCall(g.config.principal("ops-agent"), "restart", {"host": "db1", "env": "prod"},
+                                       "r1"), 3)
+    card = posted[0]["attachments"][0]["content"]
+    assert card["actions"][0] == {"type": "Action.OpenUrl", "title": "Review and decide",
+                                  "url": f"https://approvals.example.com/ui/#{req.id}"}
+    text = json.dumps(card)
+    assert '\\"host\\": \\"db1\\"' in text and "needs 2 different approvers" in text
+    assert "Action.Submit" not in text and "Action.Execute" not in text  # no unverifiable in-Teams decisions

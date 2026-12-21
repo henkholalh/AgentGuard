@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>AgentGuard approvals</title>
+<link rel="stylesheet" href="/ui/approvals.css">
+</head>
+<body>
+<header>
+  <h1>AgentGuard approvals</h1>
+  <div id="who"></div>
+</header>
+<main>
+  <section id="signin" hidden>
+    <p>Sign in with your company account to review actions that AI agents are waiting to perform.</p>
+    <button id="signin-btn" type="button">Sign in</button>
+  </section>
+  <p id="status" role="status"></p>
+  <section id="list" aria-live="polite"></section>
+</main>
+<template id="card">
+  <article class="card">
+    <h2><span class="tool"></span> <span class="tier"></span></h2>
+    <dl>
+      <dt>Agent</dt><dd class="principal"></dd>
+      <dt>Request</dt><dd class="id"></dd>
+      <dt>Approvals</dt><dd class="count"></dd>
+      <dt>Expires</dt><dd class="expires"></dd>
+    </dl>
+    <h3>Exact arguments this approval is bound to</h3>
+    <pre class="args"></pre>
+    <div class="actions">
+      <button class="approve" type="button">Approve</button>
+      <button class="reject" type="button">Reject</button>
+    </div>
+    <p class="result" role="status"></p>
+  </article>
+</template>
+<script src="/ui/approvals.js"></script>
+</body>
+</html>

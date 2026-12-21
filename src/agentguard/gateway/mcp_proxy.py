@@ -50,7 +50,7 @@ class MCPGateway:
     def __init__(
         self,
         gateway: ToolGateway,
-        principal: Principal,
+        principal: Principal | None,
         downstream: dict[str, Any],
         run_id: str | None = None,
         name: str = "agentguard-gateway",
@@ -90,20 +90,32 @@ class MCPGateway:
                 cursor = page.next_cursor
                 if not cursor:
                     break
-        self.gateway.budgets.open_run(self.run_id, self.principal.id)
-        ledger.append("run.opened", run_id=self.run_id, principal=self.principal.id)
+        if self.principal is not None:
+            self.gateway.budgets.open_run(self.run_id, self.principal.id)
+            ledger.append("run.opened", run_id=self.run_id, principal=self.principal.id)
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        self.gateway.ledger.append("run.closed", run_id=self.run_id, principal=self.principal.id)
+        if self.principal is not None:
+            self.gateway.ledger.append("run.closed", run_id=self.run_id, principal=self.principal.id)
         if self._stack is not None:
             await self._stack.__aexit__(*exc)
 
     # -- MCP handlers ----------------------------------------------------------
 
+    def _resolve(self, ctx: Any) -> tuple[Principal, str]:
+        """Who is calling, and which run. Fixed at launch here; per request in the shared gateway."""
+        if self.principal is None:
+            raise PermissionError("no principal")
+        return self.principal, self.run_id
+
     async def _list_tools(self, ctx: Any, params: Any) -> types.ListToolsResult:
+        try:
+            principal, _ = self._resolve(ctx)
+        except Exception:  # noqa: BLE001 - fail closed: an unidentified caller sees no tools
+            return types.ListToolsResult(tools=[])
         tools = []
-        for reg in self.gateway.visible_tools(self.principal):
+        for reg in self.gateway.visible_tools(principal):
             original = self._tools.get(reg.name)
             if original is None:
                 continue
@@ -122,7 +134,12 @@ class MCPGateway:
         return {k: dumped[k] for k in ("content", "structuredContent", "isError") if k in dumped}
 
     async def _call_tool(self, ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
-        call = ToolCall(self.principal, params.name, dict(params.arguments or {}), self.run_id)
+        try:
+            principal, run_id = self._resolve(ctx)
+        except Exception:  # noqa: BLE001 - fail closed
+            return types.CallToolResult(content=[types.TextContent(type="text", text="[guardrail] denied: "
+                                        "caller not authenticated")], is_error=True)
+        call = ToolCall(principal, params.name, dict(params.arguments or {}), run_id)
         outcome = await self.gateway.call(call, self._execute)
         return self.to_mcp_result(outcome)
 

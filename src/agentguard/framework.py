@@ -108,6 +108,16 @@ class Guardrails:
             else:
                 print(f"agentguard: {slack.bot_token_env} not set; approval requests will not be posted to Slack",
                       file=sys.stderr)
+        teams = cfg.approvals.teams
+        if approval_channels is None and teams is not None and cfg.approvals.web is not None:
+            url = runtime.secret(teams.url_secret)
+            if url:
+                from .identity.teams import TeamsApprovalChannel
+
+                approvals.add_channel(TeamsApprovalChannel(url, cfg.approvals.web.public_url))
+            else:
+                print(f"agentguard: {teams.url_secret} not set; approval requests will not be posted to Teams",
+                      file=sys.stderr)
         if credential_secret is None:
             value = secret(cfg.credential_secret_env, "credential secret")
             credential_secret = value.encode("utf-8") if value else secrets.token_bytes(32)

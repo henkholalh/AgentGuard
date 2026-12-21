@@ -119,6 +119,29 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gateway_server(args: argparse.Namespace) -> int:
+    """The Tool/MCP gateway as a shared network service with per-agent token authentication."""
+    import uvicorn
+
+    from .framework import Guardrails
+    from .gateway.mcp_proxy import client_target
+    from .gateway.remote import RemoteMCPGateway, build_remote_app
+    from .identity.agent_tokens import AgentTokenVerifier
+
+    g = Guardrails.from_config(args.config)
+    rg = g.config.remote_gateway
+    if rg is None:
+        raise SystemExit("remote_gateway is not configured")
+    downstream = {name: client_target(s) for name, s in g.config.servers.items()}
+    proxy = RemoteMCPGateway(g.gateway, downstream, AgentTokenVerifier(rg))
+    app = build_remote_app(proxy, path=rg.path, allowed_hosts=rg.allowed_hosts or None)
+    host = args.host or rg.host
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print("agentguard: serving beyond localhost; terminate TLS in front of this server", file=sys.stderr)
+    uvicorn.run(app, host=host, port=args.port or rg.port, log_level="warning")
+    return 0
+
+
 def _approvals(args: argparse.Namespace) -> tuple[GuardrailConfig, ApprovalService]:
     from .cloud.runtime import open_runtime
 
@@ -441,6 +464,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--cases", action="append", help="YAML file with `examples` for tool arguments")
     sp.add_argument("--fail-on-change", action="store_true")
     sp.set_defaults(fn=cmd_policy_diff)
+
+    sp = with_config(sub.add_parser("gateway-server", help="run the Tool/MCP gateway as a shared HTTP service"))
+    sp.add_argument("--host")
+    sp.add_argument("--port", type=int)
+    sp.set_defaults(fn=cmd_gateway_server)
 
     sp = with_config(sub.add_parser("monitor", help="follow the shared audit ledger and evaluate alert rules"))
     sp.add_argument("--from-start", action="store_true", help="replay the whole ledger (default: new events only)")

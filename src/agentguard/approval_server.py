@@ -22,6 +22,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -194,8 +195,53 @@ class ApprovalAPI:
 
     # -- app -------------------------------------------------------------------
 
+    # -- web approval page -----------------------------------------------------
+
+    def _security_headers(self) -> dict[str, str]:
+        from urllib.parse import urlparse
+
+        web = self.cfg.approvals.web
+        origins = []
+        if self.cfg.approvals.oidc is not None:
+            u = urlparse(self.cfg.approvals.oidc.issuer)
+            origins.append(f"{u.scheme}://{u.netloc}")
+        if web is not None:
+            origins += [o.rstrip("/") for o in web.extra_connect_origins]
+        csp = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+               f"connect-src 'self' {' '.join(dict.fromkeys(origins))}; base-uri 'none'; form-action 'none'; "
+               "frame-ancestors 'none'")
+        return {"Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "X-Frame-Options": "DENY"}
+
+    async def ui_file(self, request: Request) -> Response:
+        if self.cfg.approvals.web is None:
+            return JSONResponse({"error": "web approvals not configured"}, status_code=404)
+        name = request.path_params.get("name", "approvals.html")
+        types = {"approvals.html": "text/html; charset=utf-8", "approvals.js": "text/javascript; charset=utf-8",
+                 "approvals.css": "text/css; charset=utf-8"}
+        if name not in types:  # fixed allowlist: no path traversal possible
+            return JSONResponse({"error": "not found"}, status_code=404)
+        body = (Path(__file__).parent / "web" / name).read_bytes()
+        return Response(body, media_type=types[name], headers=self._security_headers())
+
+    async def ui_config(self, request: Request) -> Response:
+        web, oidc = self.cfg.approvals.web, self.cfg.approvals.oidc
+        if web is None or oidc is None:
+            return JSONResponse({"error": "web approvals not configured"}, status_code=404)
+        return JSONResponse({"issuer": oidc.issuer, "client_id": web.client_id, "scope": web.scope,
+                             "use_token": web.use_token, "redirect_uri": f"{web.public_url}/ui/", "api_base": ""},
+                            headers=self._security_headers())
+
+    async def ui_redirect(self, request: Request) -> Response:
+        from starlette.responses import RedirectResponse
+        return RedirectResponse("/ui/", status_code=307)
+
     def app(self) -> Starlette:
         return Starlette(routes=[
+            Route("/ui", self.ui_redirect),
+            Route("/ui/", self.ui_file),
+            Route("/ui/config.json", self.ui_config),
+            Route("/ui/{name:str}", self.ui_file),
             Route("/healthz", self.health),
             Route("/v1/approvals", self.list_approvals, methods=["GET"]),
             Route("/v1/approvals/{id}", self.get_approval, methods=["GET"]),

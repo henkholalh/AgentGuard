@@ -192,6 +192,32 @@ class SlackConfig(_Strict):
     max_request_age_seconds: int = Field(default=300, gt=0, le=600)
 
 
+class WebApprovalConfig(_Strict):
+    """Browser approval page served by the approval server; sign-in with OIDC authorization code + PKCE."""
+
+    public_url: str                        # e.g. https://approvals.example.com (where the server is reachable)
+    client_id: str                         # public (SPA) client registered at the identity provider
+    scope: str = "openid profile email"
+    use_token: Literal["id_token", "access_token"] = "id_token"  # which token the page sends to the API
+    extra_connect_origins: list[str] = Field(default_factory=list)  # IdP endpoints on other origins (CSP)
+
+    @field_validator("public_url")
+    @classmethod
+    def _https(cls, v: str) -> str:
+        from urllib.parse import urlparse
+        u = urlparse(v)
+        if u.scheme != "https" and u.hostname not in ("localhost", "127.0.0.1"):
+            raise ValueError("web.public_url must use https")
+        return v.rstrip("/")
+
+
+class TeamsApprovalConfig(_Strict):
+    """Posts an Adaptive Card per approval request to a Teams channel (Teams Workflows webhook).
+    The card's button opens the web approval page; the decision is made there after SSO sign-in."""
+
+    url_secret: str = "AGENTGUARD_TEAMS_APPROVALS_WEBHOOK"
+
+
 class ApprovalConfig(_Strict):
     ttl_seconds: float = Field(default=900, gt=0)
     required_approvals: dict[int, int] = Field(default_factory=lambda: {2: 1, 3: 2})
@@ -199,6 +225,8 @@ class ApprovalConfig(_Strict):
     mfa_required_tiers: list[int] = Field(default_factory=lambda: [3])
     allow_unverified_cli: bool = False  # development only: trusts `--as NAME`
     oidc: OIDCConfig | None = None
+    web: WebApprovalConfig | None = None
+    teams: TeamsApprovalConfig | None = None
     slack: SlackConfig | None = None
 
     @field_validator("approvers", mode="before")
@@ -594,6 +622,22 @@ class ObservabilityConfig(_Strict):
                                                          # default: run `agentguard monitor` for a global view
 
 
+class RemoteGatewayConfig(_Strict):
+    """Tool/MCP gateway as a shared network service (MCP Streamable HTTP).
+
+    Each agent authenticates with a token from your identity provider (OAuth client credentials,
+    workload identity). The token's subject is mapped to a configured principal here, so the agent's
+    identity comes from the platform, never from anything the agent says."""
+
+    oidc: OIDCConfig                                     # issuer + audience of agent tokens
+    subject_claim: str = "sub"                           # e.g. sub, azp, appid, client_id
+    agents: dict[str, str]                               # token subject -> principal id
+    host: str = "127.0.0.1"
+    port: int = Field(default=8090, gt=0, lt=65536)
+    path: str = "/mcp"
+    allowed_hosts: list[str] = Field(default_factory=list)  # Host header allowlist (DNS rebinding protection)
+
+
 class GuardrailConfig(_Strict):
     policy_version: str
     cedar_policies: str | None = None
@@ -621,6 +665,7 @@ class GuardrailConfig(_Strict):
     audit: AuditConfig = Field(default_factory=AuditConfig)
     classifiers: list[ClassifierConfig] = Field(default_factory=list)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+    remote_gateway: RemoteGatewayConfig | None = None
 
     base_dir: Path = Field(default=Path("."), exclude=True)
 
@@ -639,6 +684,16 @@ class GuardrailConfig(_Strict):
         for approver in self.approvals.approvers:
             if approver in self.principals:
                 raise ValueError(f"approver {approver!r} is also a principal: agents cannot approve")
+        if self.remote_gateway is not None:
+            for subject, pid in self.remote_gateway.agents.items():
+                if pid not in self.principals:
+                    raise ValueError(f"remote_gateway.agents[{subject!r}] names unknown principal {pid!r}")
+                if self.principals[pid].type != "agent":
+                    raise ValueError(f"remote_gateway.agents[{subject!r}]: {pid!r} is not an agent")
+        if self.approvals.teams is not None and self.approvals.web is None:
+            raise ValueError("approvals.teams needs approvals.web: the card links to the web approval page")
+        if self.approvals.web is not None and self.approvals.oidc is None:
+            raise ValueError("approvals.web needs approvals.oidc")
         return self
 
     # -- loading -------------------------------------------------------------
