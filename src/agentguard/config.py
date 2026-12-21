@@ -489,6 +489,63 @@ class AuditConfig(_Strict):
     sinks: list[AuditSinkConfig] = Field(default_factory=list)
 
 
+class ClassifierConfig(_Strict):
+    """A model-based injection classifier. It can only add findings; deterministic checks still decide."""
+
+    type: Literal["azure_prompt_shields", "aws_bedrock_guardrail", "gcp_model_armor", "http"]
+    name: str | None = None
+    apply_to: list[Literal["ingress", "tool_result", "egress"]] = Field(
+        default_factory=lambda: ["ingress", "tool_result"])
+    timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+    on_error: Literal["flag", "ignore"] = "flag"
+    redact_pii: bool = True            # mask PII before text leaves for a third-party service
+    max_chars: int = Field(default=10_000, ge=100)
+    cache_size: int = Field(default=4096, ge=0)
+    # azure_prompt_shields
+    endpoint: str | None = None        # https://<resource>.cognitiveservices.azure.com
+    key_secret: str | None = None      # omit to use Entra ID (managed / workload identity)
+    api_version: str = "2024-09-01"
+    # aws_bedrock_guardrail
+    guardrail_id: str | None = None
+    guardrail_version: str = "DRAFT"
+    region: str | None = None
+    # gcp_model_armor
+    project: str | None = None
+    location: str | None = None
+    template: str | None = None
+    # http (local / self-hosted model, e.g. a Prompt Guard or DeBERTa text-classification server)
+    url: str | None = None
+    token_secret: str | None = None
+    positive_labels: list[str] = Field(default_factory=lambda: ["INJECTION", "JAILBREAK", "MALICIOUS", "LABEL_1"])
+    threshold: float = Field(default=0.5, ge=0, le=1)
+    allow_insecure_http: bool = False  # only for cluster-internal services
+
+    @model_validator(mode="after")
+    def _required(self) -> ClassifierConfig:
+        need = {"azure_prompt_shields": ("endpoint",), "aws_bedrock_guardrail": ("guardrail_id",),
+                "gcp_model_armor": ("project", "location", "template"), "http": ("url",)}[self.type]
+        missing = [n for n in need if not getattr(self, n)]
+        if missing:
+            raise ValueError(f"classifier {self.type} needs: {', '.join(missing)}")
+        for field_name in ("endpoint", "url"):
+            value = getattr(self, field_name)
+            if value:
+                from urllib.parse import urlparse
+
+                u = urlparse(value)
+                local = u.hostname in ("localhost", "127.0.0.1", "::1")
+                if u.scheme != "https" and not (u.scheme == "http" and (local or self.allow_insecure_http)):
+                    raise ValueError(f"classifier {field_name} must be https (or http to localhost, or set "
+                                     "allow_insecure_http for a cluster-internal service)")
+        if not self.apply_to:
+            raise ValueError("classifier apply_to must not be empty")
+        return self
+
+    @property
+    def label(self) -> str:
+        return self.name or self.type
+
+
 class GuardrailConfig(_Strict):
     policy_version: str
     cedar_policies: str | None = None
@@ -514,6 +571,7 @@ class GuardrailConfig(_Strict):
     secrets: SecretsConfig = Field(default_factory=SecretsConfig)
     state: StateConfig = Field(default_factory=StateConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
+    classifiers: list[ClassifierConfig] = Field(default_factory=list)
 
     base_dir: Path = Field(default=Path("."), exclude=True)
 

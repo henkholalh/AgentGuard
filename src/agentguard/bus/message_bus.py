@@ -80,6 +80,7 @@ class MessageBus:
         ledger: AuditLedger,
         signing_key: str,
         clock: Callable[[], float] = time.time,
+        classifiers: list[Callable[[str], list[str]]] | None = None,
     ) -> None:
         self.cfg = cfg
         self.bcfg = cfg.bus
@@ -92,7 +93,8 @@ class MessageBus:
         self.public_key = keys.public_of(self._key)
         self._agent_keys = {pid: keys.load_public(p.public_key) for pid, p in cfg.principals.items() if p.public_key}
         self._guard = ResultGuard(ResultGuardConfig(mask_pii=self.bcfg.mask_pii, on_injection=self.bcfg.on_injection,
-                                                    max_result_chars=self.bcfg.max_message_bytes))
+                                                    max_result_chars=self.bcfg.max_message_bytes),
+                                  classifiers)
         self._inputs = {n: Draft202012Validator(t.input) for n, t in self.bcfg.tasks.items()}
         self._outputs = {n: Draft202012Validator(t.output) for n, t in self.bcfg.tasks.items()}
 

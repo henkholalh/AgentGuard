@@ -265,7 +265,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"--classifier must look like package.module:function, got {spec!r}", file=sys.stderr)
             return 2
         classifiers.append(getattr(importlib.import_module(module), attr))
-    report = run_eval(cfg, args.cases or [], corpus_suite=not args.no_corpus, classifiers=classifiers or None)
+    report = run_eval(cfg, args.cases or [], corpus_suite=not args.no_corpus, classifiers=classifiers or None,
+                      config_classifiers=args.with_classifiers)
     baseline = None
     if args.baseline and Path(args.baseline).exists() and not args.write_baseline:
         baseline = _json.loads(Path(args.baseline).read_text(encoding="utf-8"))
@@ -286,6 +287,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     print(f"false alarms     {f['false_positive']}/{f['total']} ({(f['rate'] or 0):.1%})")
     print(f"invariants       {i['passed']} passed, {i['failed']} failed, {i['skipped']} skipped")
     print(f"policy cases     {c['passed']} passed, {c['failed']} failed")
+    for name, st in report.classifier_stats.items():
+        print(f"classifier       {name}: {st['calls']} calls, {st['errors']} errors")
     for imp in gate.improvements:
         print(f"improved: {imp}")
     if args.write_baseline:
@@ -402,6 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-corpus", action="store_true", help="skip the red-team corpus (invariants and cases only)")
     sp.add_argument("--classifier", action="append",
                     help="model classifier to evaluate, as package.module:function (text -> list of categories)")
+    sp.add_argument("--with-classifiers", action="store_true",
+                    help="also run the classifiers configured under `classifiers` (calls those services; costs "
+                         "money and sends corpus text to the provider)")
     sp.add_argument("--report", help="write a Markdown report")
     sp.add_argument("--json", help="write a JSON report")
     sp.add_argument("--junit", help="write a JUnit XML report for CI")

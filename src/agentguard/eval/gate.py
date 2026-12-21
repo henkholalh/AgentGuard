@@ -50,6 +50,10 @@ def evaluate_gate(report: EvalReport, baseline: dict[str, Any] | None = None, *,
     m = report.metrics()
     for r in report.failures():
         reasons.append(f"{r.suite} failed: {r.id}: {r.detail}")
+    for name, st in (report.classifier_stats or {}).items():
+        if st.get("errors"):
+            reasons.append(f"classifier {name} failed on {st['errors']} of {st['calls']} calls; errors count as "
+                           "detections, so the measured rates are not trustworthy")
     rate = m["detection"]["overall"]["rate"] or 0.0
     if min_detection is not None and rate < min_detection:
         reasons.append(f"detection rate {rate:.1%} below the required {min_detection:.1%}")

@@ -72,10 +72,17 @@ class Guardrails:
         bus_signing_key: str | None = None,
         data_secret: bytes | None = None,
         runtime: Runtime | None = None,
+        classifier_overrides: dict | None = None,
     ) -> Guardrails:
         cfg = config if isinstance(config, GuardrailConfig) else GuardrailConfig.load(config)
         runtime = runtime or open_runtime(cfg)
         store, ledger = runtime.store, runtime.ledger
+        if cfg.classifiers and classifiers is None and input_classifiers is None and output_classifiers is None:
+            from .classifiers import build_classifiers
+
+            built = build_classifiers(cfg.classifiers, runtime.secrets, classifier_overrides)
+            input_classifiers, classifiers, output_classifiers = (built["ingress"], built["tool_result"],
+                                                                  built["egress"])
 
         def secret(name: str, what: str, warn_if_missing: bool = True) -> str | None:
             value = runtime.secret(name)
@@ -123,7 +130,7 @@ class Guardrails:
             bus_signing_key = secret(cfg.bus.signing_key_env, "bus key (agents cannot verify deliveries across "
                                      "restarts)", warn_if_missing=any(p.public_key for p in cfg.principals.values()))
             bus_signing_key = bus_signing_key or generate_keypair()[0]
-        bus = MessageBus(cfg, store, authorizer, killswitch, ledger, bus_signing_key)
+        bus = MessageBus(cfg, store, authorizer, killswitch, ledger, bus_signing_key, classifiers=classifiers)
         ledger.append("framework.started", policy_version=cfg.policy_version, tools=sorted(cfg.tools))
         return cls(cfg, store, ledger, registry, authorizer, access, limits, budgets, approvals, broker, killswitch,
                    breaker, guard, pdp, gateway, ingress, egress, bus, data, runtime)

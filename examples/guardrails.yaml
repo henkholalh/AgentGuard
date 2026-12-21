@@ -191,3 +191,23 @@ data:                            # PEP5: what agents read from systems and write
       pii: allow
       max_writes_per_run: 20
       retention_days: 90
+
+# Model classifiers (optional). They can only add findings; the deterministic checks still decide.
+# Measure one before relying on it:  agentguard eval -c guardrails.yaml --with-classifiers
+# classifiers:
+#   - type: azure_prompt_shields
+#     endpoint: https://<resource>.cognitiveservices.azure.com
+#     key_secret: AGENTGUARD_CONTENT_SAFETY_KEY      # omit to use Entra ID (managed identity)
+#     apply_to: [ingress, tool_result, egress]
+#   - type: aws_bedrock_guardrail
+#     guardrail_id: <id or ARN with the PROMPT_ATTACK filter enabled>
+#     guardrail_version: "1"
+#     region: eu-west-1
+#   - type: gcp_model_armor
+#     project: <project>
+#     location: europe-west4
+#     template: <template with prompt injection and jailbreak detection>
+#   - type: http                                      # self-hosted model, e.g. Prompt Guard
+#     url: http://localhost:8000/classify
+#     positive_labels: [INJECTION, JAILBREAK]
+#     threshold: 0.8

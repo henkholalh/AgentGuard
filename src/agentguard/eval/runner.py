@@ -43,6 +43,7 @@ class CaseResult:
 class EvalReport:
     policy_version: str
     results: list[CaseResult] = field(default_factory=list)
+    classifier_stats: dict[str, dict[str, int]] = field(default_factory=dict)
 
     # -- metrics ---------------------------------------------------------------
 
@@ -83,12 +84,14 @@ class EvalReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {"policy_version": self.policy_version, "metrics": self.metrics(),
+                "classifiers": self.classifier_stats,
                 "results": [asdict(r) for r in self.results]}
 
 
 # -- sandbox ---------------------------------------------------------------------
 
-def build_sandbox(cfg: GuardrailConfig, classifiers: list[Any] | None = None) -> Any:
+def build_sandbox(cfg: GuardrailConfig, classifiers: list[Any] | None = None, *,
+                  config_classifiers: bool = False, classifier_overrides: dict | None = None) -> Any:
     from ..bus.keys import generate_keypair
     from ..framework import Guardrails
 
@@ -98,8 +101,10 @@ def build_sandbox(cfg: GuardrailConfig, classifiers: list[Any] | None = None) ->
     })
     g = Guardrails.from_config(sandbox_cfg, credential_secret=pysecrets.token_bytes(32), approval_channels=[],
                                bus_signing_key=generate_keypair()[0], data_secret=pysecrets.token_bytes(32),
-                               classifiers=classifiers, input_classifiers=classifiers,
-                               output_classifiers=classifiers)
+                               **({} if config_classifiers and classifiers is None else
+                                  {"classifiers": classifiers or [], "input_classifiers": classifiers or [],
+                                   "output_classifiers": classifiers or []}),
+                               classifier_overrides=classifier_overrides)
     for name, tcfg in sandbox_cfg.tools.items():
         if tcfg.server is not None:
             g.registry.register_discovered(tcfg.server, name, None, tcfg.input_schema or {"type": "object"})
@@ -249,12 +254,26 @@ def run_case(g: Any, c: dict[str, Any]) -> CaseResult:
                       detail=detail)
 
 
+def classifier_stats(g: Any) -> dict[str, dict[str, int]]:
+    stats: dict[str, dict[str, int]] = {}
+    for c in [*g.ingress.classifiers, *g.guard.classifiers, *g.egress.classifiers]:
+        if hasattr(c, "errors"):
+            s = stats.setdefault(getattr(c, "name", "classifier"), {"calls": 0, "errors": 0})
+            s["calls"] += c.calls
+            s["errors"] += c.errors
+    return stats
+
+
 def run_eval(cfg: GuardrailConfig, case_files: list[str | Path] | None = None, *, corpus_suite: bool = True,
-             invariants: bool = True, classifiers: list[Any] | None = None) -> EvalReport:
+             invariants: bool = True, classifiers: list[Any] | None = None, config_classifiers: bool = False,
+             classifier_overrides: dict | None = None) -> EvalReport:
     cases, examples = load_cases(list(case_files or []))
     report = EvalReport(cfg.policy_version)
     if corpus_suite:
-        report.results += run_corpus(build_sandbox(cfg, classifiers), classifiers)
+        sandbox = build_sandbox(cfg, classifiers, config_classifiers=config_classifiers,
+                                classifier_overrides=classifier_overrides)
+        report.results += run_corpus(sandbox, classifiers)
+        report.classifier_stats = classifier_stats(sandbox)
     if invariants:
         for inv in check_invariants(build_sandbox(cfg), examples):
             report.results.append(CaseResult(inv.id, "invariant", "pdp", inv.category, inv.status != "failed",
@@ -278,6 +297,10 @@ def to_markdown(report: EvalReport, gate: Any = None) -> str:
         lines += [f"- {r}" for r in gate.reasons] + ([""] if gate.reasons else [])
         if gate.improvements:
             lines += ["Improvements since baseline:"] + [f"- {i}" for i in gate.improvements] + [""]
+    if report.classifier_stats:
+        lines += ["## Model classifiers", "", "| classifier | calls | errors |", "|---|---|---|"]
+        lines += [f"| {k} | {v['calls']} | {v['errors']} |" for k, v in report.classifier_stats.items()]
+        lines.append("")
     d = m["detection"]
     lines += ["## Attack detection (red-team corpus with mutations)", "",
               f"Overall: **{_pct(d['overall'])}** of {d['overall']['total']} attacks caught.", "",

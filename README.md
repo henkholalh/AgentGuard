@@ -27,7 +27,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 **Milestone 4: agent-to-agent message bus (PEP3).** Working and tested.
 **Milestone 5: data gateway (PEP5).** Working and tested.
 **Milestone 6: cloud adapters.** Secret providers, PostgreSQL state and a shared audit chain, cloud log sinks, deployment templates.
-**Milestone 7: evaluation pipeline and release gate.** Red-team corpus with mutations, policy invariants, policy test cases, baseline gate, policy change preview, CI (222 tests, passing on both SQLite and PostgreSQL).
+**Milestone 7: evaluation pipeline and release gate.** Red-team corpus with mutations, policy invariants, policy test cases, baseline gate, policy change preview, CI.
+**Milestone 8: model classifier adapters.** Azure Prompt Shields, AWS Bedrock Guardrails, Google Model Armor and self-hosted models, on every content surface, measured by the eval (240 tests, passing on both SQLite and PostgreSQL).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -78,7 +79,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 222 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
+pytest                          # 240 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -284,6 +285,33 @@ On the example configuration:
 
 **Read the last row carefully.** Pattern detectors resist rewriting tricks on phrasings they know, but they don't generalise to new wordings. That is why every decision that matters (authorization, approvals, limits, tenancy) is deterministic and independent of detection: an injection that slips past detection still can't grant itself authority. To raise detection, plug in a model classifier (Bedrock Guardrails, Azure Prompt Shields, Model Armor or a local model) and measure it with `--classifier`.
 
+## Model classifiers
+
+Pattern detection catches known phrasings, including rewritten ones, but not new wordings (about 17% on the unseen-phrasings suite). Model classifiers fill that gap. Configure them under `classifiers`:
+
+| `type` | Service | Request | Auth |
+|---|---|---|---|
+| `azure_prompt_shields` | Azure AI Content Safety, Prompt Shields | `text:shieldPrompt`, api-version 2024-09-01. Ingress is sent as `userPrompt`; tool results, memory and bus payloads as `documents` (indirect injection). | key from the secret provider, or Entra ID (managed / workload identity) |
+| `aws_bedrock_guardrail` | Amazon Bedrock Guardrails, standalone `ApplyGuardrail` | `source: INPUT`. A finding is a `PROMPT_ATTACK` filter that was detected or blocked. | IAM role (`bedrock:ApplyGuardrail`) |
+| `gcp_model_armor` | Google Cloud Model Armor | `templates.sanitizeUserPrompt`, prompt injection and jailbreak filter | Application Default Credentials |
+| `http` | your own model (for example Prompt Guard or DeBERTa behind any text-classification server) | Hugging Face style `[{label, score}]` or `{categories: [...]}` | optional bearer token |
+
+How classifiers behave:
+- **Can only add.** A classifier can add findings, never clear them; pattern detection and every deterministic check still apply.
+- **Fail safe.** A timeout or error flags the text by default (`on_error: flag`).
+- **Privacy.** PII is masked before text leaves for a third-party service (`redact_pii: true`).
+- **Cost.** Results are cached, so the same text checked at several points costs one call. Long text is chunked (`max_chars`).
+- **Coverage.** `apply_to` selects the surfaces: `ingress`, `tool_result` (tool results, memory writes and bus payloads) and `egress`.
+
+**Measure before you rely on it.** `agentguard eval -c guardrails.yaml --with-classifiers` runs the full corpus, including unseen phrasings, through your configured classifiers. It reports detection, false alarms and calls per classifier. If any call errored, the gate fails, because errors count as detections and would inflate the numbers. Eval never calls a configured service unless you pass `--with-classifiers`, because that costs money and sends the corpus text to the provider.
+
+Verification status:
+- **Azure Prompt Shields:** request and response format checked against Microsoft's documentation.
+- **Bedrock:** checked against the AWS service model (botocore `Stubber`).
+- **Model Armor:** written from the v1 REST reference as known. It could not be re-checked against live documentation here; verify it before production use.
+
+None of the three was called against a live account.
+
 ## Design rules
 
 1. **Code decides.** No model participates in authorization, limits, permissions, budgets or access.
@@ -336,7 +364,8 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 - **Microsoft Teams approvals are not built yet.** Use the REST API (OIDC) or Slack.
 - **The approval server serves plain HTTP.** Put it behind TLS (a reverse proxy, API Management or API Gateway).
 - **Run budgets, and PEP5 per-run row and write counters, are held in memory, per process.** Transaction limits, approvals, nonces and the kill switch are durable.
-- **Pattern detection doesn't generalise to new phrasings.** It catches about 17% of the unseen-phrasings suite. Add a model classifier (`classifiers=[...]`) and measure it with `agentguard eval --classifier`.
+- **Pattern detection doesn't generalise to new phrasings.** It catches about 17% of the unseen-phrasings suite. Configure a model classifier (`classifiers:`) and measure it with `agentguard eval --with-classifiers`.
+- **The classifier adapters were not called against live cloud accounts.** The Model Armor field names were not re-verified against current documentation.
 - **Invariants for MCP tools use your config's constraints and `examples`, not the server's live schema.** Provide realistic `examples` in a cases file.
 - **SQLite state suits a single host.** Use `state.backend: postgres` for multiple replicas.
 - **The cloud SDK adapters were tested against emulators, not live clouds.** AWS Secrets Manager and CloudWatch Logs run against moto; the Azure and GCP adapters run against stand-in clients that copy the SDK interfaces. PostgreSQL is tested against a real server. Rehearse in a non-production account before go-live.
@@ -346,5 +375,5 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 
 1. **More approval channels.** Teams, plus a web approval page with sign-in.
 2. **Observability.** OpenTelemetry export, anomaly alerts.
-3. **Cloud classifier and credential adapters.** Bedrock Guardrails, AI Content Safety, Model Armor; STS / Managed Identity per-call credentials.
+3. **Per-call cloud credentials.** STS / Managed Identity / service-account impersonation instead of HMAC tokens.
 4. **Remote MCP gateway.** Streamable HTTP with per-agent authentication, so the Tool/MCP gateway can run as a shared service.
