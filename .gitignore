@@ -11,3 +11,5 @@ audit.jsonl
 .env
 secrets/
 deploy/secrets/
+.DS_Store
+**/.DS_Store
