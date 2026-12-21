@@ -19,7 +19,7 @@ from typing import Any
 
 from ..config import ResultGuardConfig
 from .detectors import HIDDEN as _HIDDEN
-from .detectors import INJECTION_PATTERNS, PII_PATTERNS, mask_pii  # noqa: F401 - re-exported
+from .detectors import INJECTION_PATTERNS, PII_PATTERNS, detect_injection, mask_pii  # noqa: F401 - re-exported
 
 @dataclass
 class GuardReport:
@@ -55,9 +55,7 @@ class ResultGuard:
             report.hidden_unicode = True
             text = _HIDDEN.sub("", text)
         normalized = unicodedata.normalize("NFKC", text)
-        for name, pattern in INJECTION_PATTERNS.items():
-            if pattern.search(normalized):
-                report.injection.append(name)
+        report.injection.extend(detect_injection(text))  # shared detector: same normalisation everywhere
         for classifier in self.classifiers:
             try:
                 report.injection.extend(classifier(normalized))

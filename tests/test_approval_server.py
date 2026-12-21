@@ -11,7 +11,6 @@ from starlette.testclient import TestClient
 from agentguard import Guardrails, ToolCall
 from agentguard.approval_server import ApprovalAPI
 from agentguard.audit.ledger import AuditLedger
-from agentguard.config import OIDCConfig
 from agentguard.identity.oidc import OIDCVerifier
 from agentguard.identity.slack import APPROVE_ACTION, REJECT_ACTION, slack_signature
 from agentguard.identity.testing import LocalIdP

@@ -1,0 +1,48 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [sqlite, postgres]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: pytest
+        env:
+          AGENTGUARD_TEST_BACKEND: ${{ matrix.backend }}
+
+  release-gate:
+    name: release gate (red-team + policy invariants)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: agentguard eval
+        run: |
+          agentguard eval -c examples/guardrails.yaml --cases examples/eval-cases.yaml \
+            --baseline examples/eval-baseline.json --max-false-positives 0.02 \
+            --report eval-report.md --junit eval-junit.xml --json eval-report.json
+      - name: report summary
+        if: always()
+        run: cat eval-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-report
+          path: eval-report.*

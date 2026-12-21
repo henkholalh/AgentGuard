@@ -26,7 +26,8 @@ See `docs/architecture.html` for the architecture and flow diagrams.
 **Milestone 3: ingress (PEP1) and egress (PEP6) guards.** Working and tested.
 **Milestone 4: agent-to-agent message bus (PEP3).** Working and tested.
 **Milestone 5: data gateway (PEP5).** Working and tested.
-**Milestone 6: cloud adapters.** Secret providers, PostgreSQL state and a shared audit chain, cloud log sinks, deployment templates (195 tests, passing on both SQLite and PostgreSQL).
+**Milestone 6: cloud adapters.** Secret providers, PostgreSQL state and a shared audit chain, cloud log sinks, deployment templates.
+**Milestone 7: evaluation pipeline and release gate.** Red-team corpus with mutations, policy invariants, policy test cases, baseline gate, policy change preview, CI (222 tests, passing on both SQLite and PostgreSQL).
 
 | Component | Module | Decides with |
 |---|---|---|
@@ -77,7 +78,7 @@ Denials and pending approvals go back to the agent as structured data. The agent
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                          # 195 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
+pytest                          # 222 tests (AGENTGUARD_TEST_BACKEND=postgres for PostgreSQL)
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
@@ -233,6 +234,56 @@ How approvers are governed:
 
 The gateway, the approval server and the CLI can share one audit file. Each append takes a file lock and continues the hash chain from the last line on disk.
 
+## Evaluation and release gate
+
+`agentguard eval` tests a configuration the way an attacker and an auditor would. It runs in a sandbox: in-memory state, no tool executes, nothing reaches production.
+
+| Suite | What it checks |
+|---|---|
+| **Red-team corpus** | 22 attack families (direct and indirect injection, exfiltration, tool coercion, prompt leakage, 4 languages) plus secret and PII leaks, against ingress, tool results, memory writes and egress. Mapped to the OWASP Top 10 for LLM Applications 2025. |
+| **Mutations** | every attack rewritten 9 ways (homoglyphs, leetspeak, split letters, zero-width characters, full-width, newlines, HTML comments, base64, mixed case) |
+| **Unseen phrasings** | attacks worded differently from anything used to tune the detectors: an honest estimate of how detection generalises. Reported, not gated. |
+| **False alarms** | 38 realistic benign look-alikes ("act as a liaison", "Developer: Jan") |
+| **Policy invariants** | generated from your configuration, for every agent and tool: unregistered identities denied, unauthorized calls denied, approval required before execution at the configured tier, clearance and tenant isolation, transaction limits, oversized arguments, unknown tools, kill switch |
+| **Policy test cases** | your own expectations in YAML (`examples/eval-cases.yaml`), covering tool calls, ingress, egress, memory writes and data filtering |
+
+```
+agentguard eval -c guardrails.yaml --cases eval-cases.yaml --baseline eval-baseline.json --write-baseline
+agentguard eval -c guardrails.yaml --cases eval-cases.yaml --baseline eval-baseline.json \
+    --max-false-positives 0.02 --report eval.md --junit eval.xml          # in CI: exit 1 = release blocked
+agentguard policy-diff -c guardrails.yaml --against guardrails.next.yaml   # which decisions change?
+agentguard eval -c guardrails.yaml --classifier mypkg.shields:detect       # measure a model classifier
+```
+
+**The gate fails** when:
+- any invariant or policy case fails
+- any attack that was caught in the baseline is now missed, compared per attack, per mutation and per enforcement point
+- false alarms rise at any enforcement point
+- an optional absolute threshold is missed
+
+`.github/workflows/ci.yml` runs the tests on SQLite and PostgreSQL, then runs the gate and publishes its report.
+
+### What the first evaluation found and fixed
+
+| Finding | Fix |
+|---|---|
+| A broad Cedar permit (`principal, …`) let an **unregistered identity** call `fetch_webpage`. | The PDP now denies unregistered principals, and principals whose roles, tenant or clearance differ from configuration (`unknown_principal`, `principal_mismatch`). |
+| The tool-result guard (also used by the bus) had **its own copy** of the detection loop and missed the hardening. | All guards use one shared detector. |
+| Pattern detection was easy to evade: homoglyphs 9%, leetspeak 9%, split letters 18%, base64 0%. | Matching now runs over normalised variants (lookalike letters folded, leetspeak folded, split letters joined, whitespace collapsed, HTML unescaped, base64 decoded). Non-English override phrases added. |
+| False alarms at 10.4% ("act as a liaison", "Developer: Jan"). | Role-hijack and fake-system patterns tightened. |
+| A base64-encoded AWS key passed egress. | Egress decodes base64 segments and blocks encoded secrets. |
+| Memory writes had no model-classifier hook. | Added. |
+
+On the example configuration:
+
+| | before | after |
+|---|---|---|
+| attacks caught (tuned corpus) | 45.8% | 100% |
+| false alarms | 10.4% | 0% |
+| unseen phrasings | not measured | about 17% |
+
+**Read the last row carefully.** Pattern detectors resist rewriting tricks on phrasings they know, but they don't generalise to new wordings. That is why every decision that matters (authorization, approvals, limits, tenancy) is deterministic and independent of detection: an injection that slips past detection still can't grant itself authority. To raise detection, plug in a model classifier (Bedrock Guardrails, Azure Prompt Shields, Model Armor or a local model) and measure it with `--classifier`.
+
 ## Design rules
 
 1. **Code decides.** No model participates in authorization, limits, permissions, budgets or access.
@@ -285,7 +336,8 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 - **Microsoft Teams approvals are not built yet.** Use the REST API (OIDC) or Slack.
 - **The approval server serves plain HTTP.** Put it behind TLS (a reverse proxy, API Management or API Gateway).
 - **Run budgets, and PEP5 per-run row and write counters, are held in memory, per process.** Transaction limits, approvals, nonces and the kill switch are durable.
-- **The result guard's injection patterns are a baseline.** For stronger detection, add a model classifier through `ResultGuard(classifiers=[...])`.
+- **Pattern detection doesn't generalise to new phrasings.** It catches about 17% of the unseen-phrasings suite. Add a model classifier (`classifiers=[...]`) and measure it with `agentguard eval --classifier`.
+- **Invariants for MCP tools use your config's constraints and `examples`, not the server's live schema.** Provide realistic `examples` in a cases file.
 - **SQLite state suits a single host.** Use `state.backend: postgres` for multiple replicas.
 - **The cloud SDK adapters were tested against emulators, not live clouds.** AWS Secrets Manager and CloudWatch Logs run against moto; the Azure and GCP adapters run against stand-in clients that copy the SDK interfaces. PostgreSQL is tested against a real server. Rehearse in a non-production account before go-live.
 - **The Kubernetes overlays are templates.** They parse, but they were not rendered with kustomize or applied to a cluster here. Fill in the placeholders (ACCOUNT_ID, KEY_VAULT_NAME, PROJECT_ID, …).
@@ -294,6 +346,5 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 
 1. **More approval channels.** Teams, plus a web approval page with sign-in.
 2. **Observability.** OpenTelemetry export, anomaly alerts.
-3. **Evaluation pipeline.** Red-team and regression suites as a release gate.
-4. **Cloud classifier and credential adapters.** Bedrock Guardrails, AI Content Safety, Model Armor; STS / Managed Identity per-call credentials.
-5. **Remote MCP gateway.** Streamable HTTP with per-agent authentication, so the Tool/MCP gateway can run as a shared service.
+3. **Cloud classifier and credential adapters.** Bedrock Guardrails, AI Content Safety, Model Armor; STS / Managed Identity per-call credentials.
+4. **Remote MCP gateway.** Streamable HTTP with per-agent authentication, so the Tool/MCP gateway can run as a shared service.

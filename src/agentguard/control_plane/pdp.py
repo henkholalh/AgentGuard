@@ -67,6 +67,19 @@ class PolicyDecisionPoint:
         self.breaker = breaker
         self.approvals = approvals
 
+    def _check_principal(self, call: ToolCall) -> CheckResult:
+        """Identity is fixed outside the prompt: only registered principals, with exactly the configured
+        roles, tenant and clearance, can be authorized. A forged or unregistered identity is denied."""
+        pid = call.principal.id
+        if pid not in self.cfg.principals:
+            return CheckResult.failed("unknown_principal")
+        expected = self.cfg.principal(pid)
+        actual = call.principal
+        if (tuple(sorted(actual.roles)) != tuple(sorted(expected.roles)) or actual.tenant != expected.tenant
+                or actual.clearance != expected.clearance or actual.type != expected.type):
+            return CheckResult.failed("principal_mismatch")
+        return CheckResult.passed()
+
     def evaluate(self, call: ToolCall) -> Decision:
         decision = Decision(Effect.DENY, policy_version=self.cfg.policy_version)
         tool_cfg = self.cfg.tools.get(call.tool)
@@ -86,6 +99,8 @@ class PolicyDecisionPoint:
                 return False
             return True
 
+        if not run("principal", lambda: self._check_principal(call)):
+            return decision
         if not run("kill_switch", lambda: self.killswitch.check(call)):
             return decision
         if tool_cfg is None or not run("tool_registry", lambda: self.registry.check_callable(call.tool)):

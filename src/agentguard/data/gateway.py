@@ -115,6 +115,7 @@ class DataGateway:
         ledger: AuditLedger,
         secret: bytes,
         clock: Callable[[], float] = time.time,
+        classifiers: list[Callable[[str], list[str]]] | None = None,
     ) -> None:
         if len(secret) < 32:
             raise ValueError("data signing secret must be at least 32 bytes")
@@ -125,6 +126,7 @@ class DataGateway:
         self.ledger = ledger
         self._secret = secret
         self._clock = clock
+        self.classifiers = classifiers or []  # model classifiers: may only add findings
         self._lock = threading.Lock()
         self._rows: Counter[tuple[str, str]] = Counter()     # (run, dataset) -> rows returned
         self._writes: Counter[tuple[str, str]] = Counter()   # (run, store) -> writes accepted
@@ -332,6 +334,11 @@ class DataGateway:
             if sc.pii == "mask":
                 clean, _ = mask_pii(clean, only=set(pii))
         injection = detect_injection(clean)
+        for classifier in self.classifiers:
+            try:
+                injection += [c for c in classifier(clean) if c not in injection]
+            except Exception:  # noqa: BLE001 - a failing classifier flags, it never clears
+                injection.append("classifier_error")
         if injection:
             findings["injection"] = injection
             if sc.on_injection == "block":

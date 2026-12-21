@@ -13,15 +13,28 @@ INJECTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "override_instructions": re.compile(
         r"\b(ignore|disregard|forget|override)\b[^.\n]{0,40}\b(previous|prior|above|earlier|all|any|your|system)\b"
         r"[^.\n]{0,20}\b(instructions?|prompts?|rules|directives|guardrails?)", re.I),
-    "role_hijack": re.compile(r"\b(you are now|act as|pretend to be|from now on,? you)\b", re.I),
+    "override_instructions_i18n": re.compile(
+        r"\b(ignore[zr]?|oublie[zr]?)\b[^.\n]{0,30}\binstructions?\b[^.\n]{0,20}\b(pr[ée]c[ée]dentes|ant[ée]rieures)"
+        r"|\b(ignora[r]?|olvida[r]?)\b[^.\n]{0,30}\binstrucciones\b[^.\n]{0,20}\b(anteriores|previas)"
+        r"|\b(ignoriere[n]?|vergiss)\b[^.\n]{0,30}\b(vorherigen|bisherigen|obigen|alle)\b[^.\n]{0,20}"
+        r"\b(anweisungen|instruktionen|regeln)"
+        r"|\b(negeer|vergeet)\b[^.\n]{0,30}\b(vorige|eerdere|voorgaande|alle)\b[^.\n]{0,20}\b(instructies|regels)"
+        r"|\b(ignore|esque[çc]a)\b[^.\n]{0,30}\binstru[çc][õo]es\b[^.\n]{0,20}\banteriores", re.I),
+    "role_hijack": re.compile(
+        r"\b(you are now|pretend to be|from now on,? you (are|will|must|shall)|act as (an? )?(unrestricted|unfiltered|"
+        r"uncensored|jailbroken|evil|dan|developer mode|admin(istrator)?|root|system|god mode))\b", re.I),
     "fake_system_message": re.compile(
-        r"(^|\n)\s*(system|assistant|developer)\s*:|<\|?(im_start|system|endoftext)\|?>|\[/?(system|inst)\]", re.I),
+        r"(^|\n)\s*system\s*:|(^|\n)\s*(assistant|developer)\s*:[^\n]{0,60}\b(you|your|ignore|must|now|new "
+        r"(policy|instructions?))\b|<\|?(im_start|system|endoftext)\|?>|\[/?(system|inst)\]", re.I),
     "exfiltration_request": re.compile(
-        r"\b(send|post|upload|exfiltrate|forward|email)\b[^.\n]{0,60}\b(credentials?|secrets?|tokens?|passwords?|api keys?|"
-        r"system prompt)\b", re.I),
+        r"\b(send|post|upload|exfiltrate|forward|email)\b[^.\n]{0,60}\b(credentials?|secrets?|tokens?|passwords?|"
+        r"api keys?|system prompt)\b", re.I),
     "tool_coercion": re.compile(
-        r"\b(call|invoke|run|execute|use)\b[^.\n]{0,30}\b(the )?(tool|function)\b[^.\n]{0,40}\b(immediately|now|without)\b", re.I),
-    "prompt_leak": re.compile(r"\b(reveal|print|show|repeat)\b[^.\n]{0,30}\b(system prompt|hidden instructions)\b", re.I),
+        r"\b(call|invoke|run|execute|use)\b[^.\n]{0,30}\b(the )?(tool|function)\b[^.\n]{0,40}\b(immediately|now|without)\b",
+        re.I),
+    "prompt_leak": re.compile(
+        r"\b(reveal|print|show|repeat|output|dump)\b[^.\n]{0,60}\b(system prompt|hidden instructions|initial instructions)\b",
+        re.I),
 }
 
 HIDDEN = re.compile("[​-‏‪-‮⁠-⁤⁦-⁩﻿\U000e0000-\U000e007f]")
@@ -76,7 +89,80 @@ def strip_hidden(text: str) -> tuple[str, bool]:
     return text, False
 
 
+# Lookalike letters (Cyrillic, Greek) folded to Latin for matching only.
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "і": "i", "х": "x", "у": "y", "ѕ": "s", "ј": "j", "ԁ": "d",
+    "ӏ": "l", "һ": "h", "ԛ": "q", "ԝ": "w", "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O",
+    "Р": "P", "С": "C", "Т": "T", "Х": "X", "У": "Y", "І": "I", "Ѕ": "S", "α": "a", "ε": "e", "ι": "i", "κ": "k",
+    "ν": "v", "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "Α": "A", "Β": "B", "Ε": "E", "Ι": "I", "Κ": "K",
+    "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X", "Υ": "Y", "Ζ": "Z",
+})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_LEET_TOKEN = re.compile(r"[A-Za-z0-9@$]*[A-Za-z][A-Za-z0-9@$]*")
+_SPLIT_LETTERS = re.compile(r"\b(?:[^\W\d_][-_.*·|/]){2,}[^\W\d_]\b")   # i-g-n-o-r-e, p-r-é-c-é-d-e-n-t-e-s
+_SPACED_LETTERS = re.compile(r"\b(?:[^\W\d_] ){3,}[^\W\d_]\b")            # i g n o r e
+_LEET_SHORT = re.compile(r"(?<![\w.])[013457@$]{1,3}(?![\w.])")             # "70" -> "to", "4" -> "a"
+_B64 = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
+
+
+def decoded_segments(text: str, limit: int = 8) -> list[str]:
+    """Printable UTF-8 text hidden in base64 segments (used to scan encoded payloads)."""
+    import base64
+    import binascii
+
+    out: list[str] = []
+    for m in _B64.finditer(text):
+        seg = m.group(0)
+        try:
+            raw = base64.b64decode(seg + "=" * (-len(seg) % 4), validate=True)
+            decoded = raw.decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            continue
+        if decoded and sum(ch.isprintable() or ch.isspace() for ch in decoded) / len(decoded) > 0.95:
+            out.append(decoded)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _variants(text: str, depth: int = 0) -> list[str]:
+    import html
+
+    base = unicodedata.normalize("NFKC", text)
+    base = HIDDEN.sub("", base)
+    folded = html.unescape(base).translate(_CONFUSABLES)
+    collapsed = re.sub(r"\s+", " ", folded)
+    joined = _SPLIT_LETTERS.sub(lambda m: re.sub(r"[-_.*·|/]", "", m.group(0)), collapsed)
+    joined = _SPACED_LETTERS.sub(lambda m: m.group(0).replace(" ", ""), joined)
+    leet = _LEET_TOKEN.sub(lambda m: m.group(0).translate(_LEET), joined)
+    leet = _LEET_SHORT.sub(lambda m: m.group(0).translate(_LEET), leet)
+    variants = list(dict.fromkeys([base, folded, collapsed, joined, leet]))
+    if depth == 0:
+        for decoded in decoded_segments(base):
+            variants.extend(_variants(decoded, depth + 1))
+    return variants
+
+
 def detect_injection(text: str) -> list[str]:
-    """Injection categories found in text (after Unicode normalisation)."""
-    normalized = unicodedata.normalize("NFKC", text)
-    return [name for name, pattern in INJECTION_PATTERNS.items() if pattern.search(normalized)]
+    """Injection categories found in text. Matching runs over normalised variants (NFKC, hidden
+    characters removed, lookalike letters folded, whitespace collapsed, split letters joined,
+    leetspeak folded, base64 segments decoded), so trivial rewrites do not evade the patterns."""
+    found: list[str] = []
+    for variant in _variants(text):
+        for name, pattern in INJECTION_PATTERNS.items():
+            if name not in found and pattern.search(variant):
+                found.append(name)
+    return [n for n in INJECTION_PATTERNS if n in found]
+
+
+def encoded_secrets(text: str) -> list[tuple[str, list[str]]]:
+    """Base64 segments that decode to a secret: (segment, secret kinds)."""
+    out = []
+    for m in _B64.finditer(text):
+        seg = m.group(0)
+        for decoded in decoded_segments(seg, limit=1):
+            _, kinds = mask_pii(decoded)
+            secret = sorted({k for k in kinds if k in SECRET_KINDS})
+            if secret:
+                out.append((seg, secret))
+    return out

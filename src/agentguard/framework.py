@@ -113,7 +113,8 @@ class Guardrails:
             value = secret(cfg.data.signing_secret_env, "data signing secret (stored memory signatures will not "
                            "verify after a restart)", warn_if_missing=bool(cfg.data.memory_stores))
             data_secret = value.encode("utf-8") if value else secrets.token_bytes(32)
-        data = DataGateway(cfg.data, authorizer, approvals, killswitch, ledger, data_secret)
+        data = DataGateway(cfg.data, authorizer, approvals, killswitch, ledger, data_secret,
+                           classifiers=classifiers)
         gateway = ToolGateway(cfg, pdp, registry, authorizer, limits, budgets, approvals, broker, breaker, guard,
                               ledger, data)
         ingress = IngressGuard(cfg.ingress, RateLimiter(store), killswitch, ledger, input_classifiers)

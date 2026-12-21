@@ -63,7 +63,7 @@ html{scroll-padding-top:24px}
 <main>
 <h1>The LLM proposes. The control plane decides.</h1>
 <p class="lede">A portable guardrail framework for agentic AI. Deterministic services own every allow/deny decision; enforcement points sit on every path an agent can take; humans approve risky actions before they run.</p>
-<p class="lede"><b>Built and tested:</b> control plane, PEP1 ingress, PEP3 message bus, PEP4 Tool/MCP gateway, PEP5 data gateway, PEP6 egress, verified-identity approvals, audit ledger, cloud adapters (secrets: AWS / Azure / GCP; shared PostgreSQL state and audit chain; cloud log sinks; Kubernetes overlays for EKS / AKS / GKE). <b>Next:</b> Teams approvals, OpenTelemetry, red-team evaluation pipeline. Code: <a href="https://github.com/henkholalh/AgentGuard" style="color:inherit">github.com/henkholalh/AgentGuard</a></p>
+<p class="lede"><b>Built and tested:</b> control plane, PEP1 ingress, PEP3 message bus, PEP4 Tool/MCP gateway, PEP5 data gateway, PEP6 egress, verified-identity approvals, audit ledger, cloud adapters (secrets: AWS / Azure / GCP; shared PostgreSQL state and audit chain; cloud log sinks; Kubernetes overlays for EKS / AKS / GKE). evaluation pipeline and release gate (red-team corpus with mutations, policy invariants, CI). <b>Next:</b> model classifier adapters, OpenTelemetry, Teams approvals. Code: <a href="https://github.com/henkholalh/AgentGuard" style="color:inherit">github.com/henkholalh/AgentGuard</a></p>
 <nav>
 <a href="#system">1 · System architecture</a>
 <a href="#flow">2 · Request and tool-call flow</a>

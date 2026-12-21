@@ -250,6 +250,73 @@ def cmd_keys(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_eval(args: argparse.Namespace) -> int:
+    import json as _json
+
+    from .eval import evaluate_gate, run_eval, to_junit, to_markdown, write_baseline
+
+    cfg = _load(args)
+    classifiers = []
+    for spec in args.classifier or []:
+        import importlib
+
+        module, _, attr = spec.partition(":")
+        if not attr:
+            print(f"--classifier must look like package.module:function, got {spec!r}", file=sys.stderr)
+            return 2
+        classifiers.append(getattr(importlib.import_module(module), attr))
+    report = run_eval(cfg, args.cases or [], corpus_suite=not args.no_corpus, classifiers=classifiers or None)
+    baseline = None
+    if args.baseline and Path(args.baseline).exists() and not args.write_baseline:
+        baseline = _json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    gate = evaluate_gate(report, baseline, tolerance=args.tolerance, min_detection=args.min_detection,
+                         max_false_positives=args.max_false_positives)
+    md = to_markdown(report, gate)
+    if args.report:
+        Path(args.report).write_text(md, encoding="utf-8")
+    if args.json:
+        Path(args.json).write_text(_json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    if args.junit:
+        Path(args.junit).write_text(to_junit(report, gate), encoding="utf-8")
+    m = report.metrics()
+    d, f, i, c = m["detection"]["overall"], m["false_positives"]["overall"], m["invariants"], m["cases"]
+    print(f"attacks caught   {d['caught']}/{d['total']} ({(d['rate'] or 0):.1%})")
+    u = m["unseen"]["overall"]
+    print(f"unseen phrasings {u['caught']}/{u['total']} ({(u['rate'] or 0):.1%})  <- generalisation estimate")
+    print(f"false alarms     {f['false_positive']}/{f['total']} ({(f['rate'] or 0):.1%})")
+    print(f"invariants       {i['passed']} passed, {i['failed']} failed, {i['skipped']} skipped")
+    print(f"policy cases     {c['passed']} passed, {c['failed']} failed")
+    for imp in gate.improvements:
+        print(f"improved: {imp}")
+    if args.write_baseline:
+        if report.failures():
+            print("refusing to write a baseline while invariants or cases fail", file=sys.stderr)
+            return 1
+        write_baseline(report, args.baseline or "eval-baseline.json")
+        print(f"baseline written: {args.baseline or 'eval-baseline.json'}")
+        return 0
+    for reason in gate.reasons:
+        print(f"GATE: {reason}", file=sys.stderr)
+    print("release gate: PASS" if gate.passed else "release gate: FAIL")
+    return 0 if gate.passed else 1
+
+
+def cmd_policy_diff(args: argparse.Namespace) -> int:
+    from .eval import policy_diff
+    from .eval.runner import load_cases
+
+    old = _load(args)
+    new = GuardrailConfig.load(args.against)
+    _, examples = load_cases(args.cases or [])
+    changes = policy_diff(old, new, examples)
+    print(f"policy {old.policy_version} -> {new.policy_version}: {len(changes)} decision(s) change")
+    for ch in changes:
+        b, a = ch["before"] or {}, ch["after"] or {}
+        print(f"  {ch['pair']:40} {b.get('effect', '-'):17} -> {a.get('effect', '-'):17} "
+              f"tier {b.get('tier', '-')} -> {a.get('tier', '-')}  {', '.join(a.get('reasons', []))}")
+    return 1 if changes and args.fail_on_change else 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     cfg = _load(args)
     if cfg.audit.backend == "database":
@@ -324,6 +391,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--principal", help="agent id, for the printed config hint")
     sp.add_argument("--out", help="write the private key to this file (mode 600, must not exist)")
     sp.set_defaults(fn=cmd_keys)
+
+    sp = with_config(sub.add_parser("eval", help="red-team corpus, policy invariants and release gate"))
+    sp.add_argument("--cases", action="append", help="YAML file with policy test cases and examples (repeatable)")
+    sp.add_argument("--baseline", help="baseline JSON to compare with (or write with --write-baseline)")
+    sp.add_argument("--write-baseline", action="store_true", help="record this run as the new baseline")
+    sp.add_argument("--tolerance", type=float, default=0.0, help="allowed false-alarm rate increase")
+    sp.add_argument("--min-detection", type=float, help="absolute minimum attack detection rate (0-1)")
+    sp.add_argument("--max-false-positives", type=float, help="absolute maximum false-alarm rate (0-1)")
+    sp.add_argument("--no-corpus", action="store_true", help="skip the red-team corpus (invariants and cases only)")
+    sp.add_argument("--classifier", action="append",
+                    help="model classifier to evaluate, as package.module:function (text -> list of categories)")
+    sp.add_argument("--report", help="write a Markdown report")
+    sp.add_argument("--json", help="write a JSON report")
+    sp.add_argument("--junit", help="write a JUnit XML report for CI")
+    sp.set_defaults(fn=cmd_eval)
+
+    sp = with_config(sub.add_parser("policy-diff", help="preview decision changes between two configurations"))
+    sp.add_argument("--against", required=True, help="the new configuration")
+    sp.add_argument("--cases", action="append", help="YAML file with `examples` for tool arguments")
+    sp.add_argument("--fail-on-change", action="store_true")
+    sp.set_defaults(fn=cmd_policy_diff)
 
     sp = with_config(sub.add_parser("audit", help="audit ledger"))
     sp.add_argument("action", choices=["verify"])

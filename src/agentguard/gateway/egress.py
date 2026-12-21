@@ -34,7 +34,7 @@ from ..config import EgressConfig
 from ..control_plane.approvals import ApprovalService
 from ..control_plane.killswitch import KillSwitch
 from ..models import Principal, ToolCall, sha256_hex
-from .detectors import SECRET_KINDS, detect_injection, mask_pii, strip_hidden
+from .detectors import SECRET_KINDS, detect_injection, encoded_secrets, mask_pii, strip_hidden
 
 Classifier = Callable[[str], list[str]]
 
@@ -162,15 +162,22 @@ class EgressGuard:
             actions.append(("flag", "hidden_unicode"))
 
         _, kinds = mask_pii(text)
-        secrets = sorted({k for k in kinds if k in SECRET_KINDS})
-        pii = sorted({k for k in kinds if k not in SECRET_KINDS})
+        encoded = encoded_secrets(text)
+        if encoded:
+            kinds = list(kinds) + [f"ENCODED_{k}" for _, ks in encoded for k in ks]
+            if self.cfg.secrets == "mask":
+                for seg, _ in encoded:
+                    text = text.replace(seg, "[REDACTED:ENCODED_SECRET]")
+        secrets = sorted({k for k in kinds if k in SECRET_KINDS or k.startswith("ENCODED_")})
+        pii = sorted({k for k in kinds if k not in SECRET_KINDS and not k.startswith("ENCODED_")})
         if secrets:
             findings["secrets"] = secrets
             actions.append((self.cfg.secrets, "secret_in_output"))
         if pii:
             findings["pii"] = pii
             actions.append((self.cfg.pii if self.cfg.pii != "allow" else "flag", "pii_in_output"))
-        to_mask = {k for k in kinds if (k in SECRET_KINDS and self.cfg.secrets == "mask")
+        plain = [k for k in kinds if not k.startswith("ENCODED_")]
+        to_mask = {k for k in plain if (k in SECRET_KINDS and self.cfg.secrets == "mask")
                    or (k not in SECRET_KINDS and self.cfg.pii == "mask")}
         if to_mask:
             text, _ = mask_pii(text, only=to_mask)
