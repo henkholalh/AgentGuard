@@ -72,7 +72,10 @@ class TeamsApprovalChannel:
                 if status >= 300:
                     raise RuntimeError(f"HTTP {status}")
             except Exception as exc:  # noqa: BLE001 - a notification failure must not affect enforcement
-                print(f"agentguard: Teams notification failed: {type(exc).__name__}", file=sys.stderr)
+                code = getattr(exc, "code", None)  # HTTP status only: the webhook URL is a secret, never print it
+                detail = f"HTTP {code}" if code else (str(exc) if isinstance(exc, RuntimeError) else "")
+                print(f"agentguard: Teams notification failed: {type(exc).__name__} {detail}".rstrip(),
+                      file=sys.stderr)
 
         if self._background:
             threading.Thread(target=send, daemon=True).start()

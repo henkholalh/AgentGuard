@@ -85,6 +85,8 @@ pytest                          # 258 tests (AGENTGUARD_TEST_BACKEND=postgres fo
 python examples/demo.py         # end-to-end walkthrough, in-process
 ```
 
+To test with a real identity provider (Entra ID SSO) and a Teams channel, follow [TESTING.md](TESTING.md).
+
 Run the gateway for a real agent (stdio MCP). Point your agent's MCP client at this command instead of at the tool servers:
 
 ```bash
@@ -467,7 +469,6 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 
 ## Known limits
 
-- **Microsoft Teams approvals are not built yet.** Use the REST API (OIDC) or Slack.
 - **The approval server serves plain HTTP.** Put it behind TLS (a reverse proxy, API Management or API Gateway).
 - **Run budgets, and PEP5 per-run row and write counters, are held in memory, per process.** Transaction limits, approvals, nonces and the kill switch are durable.
 - **Pattern detection doesn't generalise to new phrasings.** It catches about 17% of the unseen-phrasings suite. Configure a model classifier (`classifiers:`) and measure it with `agentguard eval --with-classifiers`.
@@ -476,8 +477,8 @@ Deployment: [`deploy/`](deploy/README.md) has a Dockerfile, a compose file for a
 - **SQLite state suits a single host.** Use `state.backend: postgres` for multiple replicas.
 - **The cloud SDK adapters were tested against emulators, not live clouds.** AWS Secrets Manager and CloudWatch Logs run against moto; the Azure and GCP adapters run against stand-in clients that copy the SDK interfaces. PostgreSQL is tested against a real server. Rehearse in a non-production account before go-live.
 - **Alerting was tested in-process and against a shared SQLite/PostgreSQL ledger.** It was not tested against a live Teams/Slack webhook or a live OTLP backend; the OTel export is tested with the SDK's in-memory readers.
-- **The web approval page was not run in a browser against a live identity provider.** Its server side (routes, security headers, verified API) is tested; its sign-in script passed a syntax check only. The Teams card was not posted to a live webhook. Try both in a test tenant first.
-- **The shared gateway was tested in-process and over a local socket** with a local test identity provider, not with a cloud identity provider's real tokens.
+- **The web approval page was not run in a browser against a live identity provider.** Its server side (routes, security headers, verified API) is tested; its sign-in script passed a syntax check only. The Teams card was not posted to a live webhook. [TESTING.md](TESTING.md) has step-by-step tests for both.
+- **The shared gateway was tested in-process and over a local socket** with a local test identity provider, not with a cloud identity provider's real tokens. See test 3 in [TESTING.md](TESTING.md).
 - **The Kubernetes overlays are templates.** They parse, but they were not rendered with kustomize or applied to a cluster here. Fill in the placeholders (ACCOUNT_ID, KEY_VAULT_NAME, PROJECT_ID, …).
 
 ## Roadmap

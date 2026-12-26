@@ -156,5 +156,6 @@ class OIDCVerifier:
         }
         if len(matches) != 1:
             raise IdentityError("not an approver",
-                                "identity matches no approver" if not matches else f"identity matches {sorted(matches)}")
+                                (f"identity matches no approver (sub={sub!r}, {self.cfg.email_claim}={email!r})"
+                                 if not matches else f"identity matches {sorted(matches)}"))
         return matches.pop()

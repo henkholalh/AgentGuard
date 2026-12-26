@@ -13,3 +13,6 @@ secrets/
 deploy/secrets/
 .DS_Store
 **/.DS_Store
+
+# Local test configs (tenant ids, approver emails)
+*.local.yaml
